@@ -1,7 +1,7 @@
 #ifndef __KERN_MM_MEMLAYOUT_H__
 #define __KERN_MM_MEMLAYOUT_H__
 
-// The following diagram is retained verbatim from the Lab4 skeleton;
+// The following diagram is retained from the Lab5 skeleton;
 // the address constants below define the actual RV64 layout.
 /* This file contains the definitions for memory management in our OS. */
 
@@ -22,10 +22,24 @@
  *                            |    Remapped Physical Memory     | RW/-- KMEMSIZE
  *                            |                                 |
  *     KERNBASE ------------> +---------------------------------+ 0xC0000000
+ *                            |        Invalid Memory (*)       | --/--
+ *     USERTOP -------------> +---------------------------------+ 0xB0000000
+ *                            |           User stack            |
+ *                            +---------------------------------+
  *                            |                                 |
- *                            |                                 |
+ *                            :                                 :
+ *                            |         ~~~~~~~~~~~~~~~~        |
+ *                            :                                 :
  *                            |                                 |
  *                            ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+ *                            |       User Program & Heap       |
+ *     UTEXT ---------------> +---------------------------------+ 0x00800000
+ *                            |        Invalid Memory (*)       | --/--
+ *                            |  - - - - - - - - - - - - - - -  |
+ *                            |    User STAB Data (optional)    |
+ *     USERBASE, USTAB------> +---------------------------------+ 0x00200000
+ *                            |        Invalid Memory (*)       | --/--
+ *     0 -------------------> +---------------------------------+ 0x00000000
  * (*) Note: The kernel ensures that "Invalid Memory" is *never* mapped.
  *     "Empty Memory" is normally unmapped, but user programs may map pages
  *     there if desired.
@@ -43,8 +57,29 @@
 #define PHYSICAL_MEMORY_OFFSET      0xFFFFFFFF40000000
 
 
+/* *
+ * Virtual page table. Entry PDX[VPT] in the PD (Page Directory) contains
+ * a pointer to the page directory itself, thereby turning the PD into a page
+ * table, which maps all the PTEs (Page Table Entry) containing the page mappings
+ * for the entire virtual address space into that 4 Meg region starting at VPT.
+ * */
+
 #define KSTACKPAGE          2                           // # of pages in kernel stack
 #define KSTACKSIZE          (KSTACKPAGE * PGSIZE)       // sizeof kernel stack
+
+#define USERTOP             0x80000000
+#define USTACKTOP           USERTOP
+#define USTACKPAGE          256                       // # of pages in user stack
+#define USTACKSIZE          (USTACKPAGE * PGSIZE)     // sizeof user stack
+
+#define USERBASE            0x00200000
+#define UTEXT               0x00800000                // where user programs generally begin
+#define USTAB               USERBASE                  // the location of the user STABS data structure
+
+#define USER_ACCESS(start, end) \
+    (USERBASE <= (start) && (start) < (end) && (end) <= USERTOP)
+#define KERN_ACCESS(start, end) \
+    (KERNBASE <= (start) && (start) < (end) && (end) <= KERNTOP)
 
 #ifndef __ASSEMBLER__
 

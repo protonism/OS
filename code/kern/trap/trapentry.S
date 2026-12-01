@@ -3,8 +3,13 @@
     # 汇编宏
     .macro SAVE_ALL
 
-    csrw sscratch, sp
-    # 由于还没有实现用户态程序，这里sp不需要判断是否是用户态导致的trap
+    # If coming from userspace, preserve the user stack pointer and load
+    # the kernel stack pointer. If we came from the kernel, sscratch
+    # will contain 0, and we should continue on the current stack.
+    csrrw sp, sscratch, sp
+    bnez sp, 1f
+    csrr sp, sscratch
+1:
 
     addi sp, sp, -36 * REGBYTES 
     # save gprs
@@ -61,7 +66,7 @@
 
     .macro RESTORE_ALL
 
-    #lab3:填写你在lab3中实现的代码
+    #lab3：填写你在lab3中实现的代码，并进行修改补充
     #lab3 function1 YOUR CODE -lzs负责
     # 这里可以直接使用sp，因为trap跳转回来的sp(callee)需要被调用者恢复到原来的值
     # 恢复CSR
@@ -69,6 +74,14 @@
     LOAD s2, 33*REGBYTES(sp)
     LOAD s3, 34*REGBYTES(sp)
     LOAD s4, 35*REGBYTES(sp)
+
+    # Set sscratch to the kernel stack top only when returning to user mode.
+    andi t0, s1, SSTATUS_SPP
+    bnez t0, 1f
+    addi t0, sp, 36 * REGBYTES
+    csrw sscratch, t0
+1:
+
     csrw sstatus, s1
     csrw sepc, s2
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.17)
-project(lab4 C)
+project(lab5 C)
 
 set(CMAKE_C_STANDARD 11)
 
@@ -14,11 +14,23 @@ include_directories(kern/mm)
 include_directories(kern/process)
 include_directories(kern/schedule)
 include_directories(kern/sync)
+include_directories(kern/syscall)
 include_directories(kern/trap)
 include_directories(libs)
 include_directories(tools)
+include_directories(user)
+include_directories(user/libs)
 
-add_executable(lab4
+# Use the lab Makefile to link the RISC-V kernel and embedded user ELFs.
+find_program(LAB_MAKE NAMES gmake make)
+if(NOT LAB_MAKE)
+    message(FATAL_ERROR "GNU Make is required to build Lab5")
+endif()
+
+add_custom_target(lab5 ALL
+        COMMAND "${LAB_MAKE}"
+        WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
+        SOURCES
         kern/debug/assert.h
         kern/debug/kdebug.c
         kern/debug/kdebug.h
@@ -30,19 +42,19 @@ add_executable(lab4
         kern/driver/clock.h
         kern/driver/console.c
         kern/driver/console.h
-        kern/driver/ide.c
-        kern/driver/ide.h
+        kern/driver/dtb.c
+        kern/driver/dtb.h
         kern/driver/intr.c
         kern/driver/intr.h
         kern/driver/kbdreg.h
         kern/driver/picirq.c
         kern/driver/picirq.h
-        kern/fs/fs.h
-        kern/fs/swapfs.c
-        kern/fs/swapfs.h
+        kern/init/entry.S
         kern/init/init.c
         kern/libs/readline.c
         kern/libs/stdio.c
+        kern/mm/best_fit_pmm.c
+        kern/mm/best_fit_pmm.h
         kern/mm/default_pmm.c
         kern/mm/default_pmm.h
         kern/mm/kmalloc.c
@@ -51,19 +63,20 @@ add_executable(lab4
         kern/mm/mmu.h
         kern/mm/pmm.c
         kern/mm/pmm.h
-        kern/mm/swap.c
-        kern/mm/swap.h
-        kern/mm/swap_fifo.c
-        kern/mm/swap_fifo.h
         kern/mm/vmm.c
         kern/mm/vmm.h
+        kern/process/entry.S
         kern/process/proc.c
         kern/process/proc.h
+        kern/process/switch.S
         kern/schedule/sched.c
         kern/schedule/sched.h
         kern/sync/sync.h
+        kern/syscall/syscall.c
+        kern/syscall/syscall.h
         kern/trap/trap.c
         kern/trap/trap.h
+        kern/trap/trapentry.S
         libs/atomic.h
         libs/defs.h
         libs/elf.h
@@ -79,5 +92,30 @@ add_executable(lab4
         libs/stdlib.h
         libs/string.c
         libs/string.h
+        libs/unistd.h
         tools/sign.c
-        tools/vector.c)
+        tools/user.ld
+        tools/vector.c
+        user/badarg.c
+        user/badsegment.c
+        user/divzero.c
+        user/exit.c
+        user/faultread.c
+        user/faultreadkernel.c
+        user/forktest.c
+        user/forktree.c
+        user/hello.c
+        user/libs/initcode.S
+        user/libs/panic.c
+        user/libs/stdio.c
+        user/libs/syscall.c
+        user/libs/syscall.h
+        user/libs/ulib.c
+        user/libs/ulib.h
+        user/libs/umain.c
+        user/pgdir.c
+        user/softint.c
+        user/spin.c
+        user/testbss.c
+        user/waitkill.c
+        user/yield.c)

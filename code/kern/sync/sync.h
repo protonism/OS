@@ -2,8 +2,11 @@
 #define __KERN_SYNC_SYNC_H__
 
 #include <defs.h>
+#include <assert.h>
+#include <atomic.h>
 #include <intr.h>
 #include <riscv.h>
+#include <sched.h>
 
 static inline bool __intr_save(void) {
     if (read_csr(sstatus) & SSTATUS_SIE) {
@@ -24,5 +27,28 @@ static inline void __intr_restore(bool flag) {
         x = __intr_save(); \
     } while (0)
 #define local_intr_restore(x) __intr_restore(x);
+
+/* The atomic bit operations work on a machine word. */
+typedef volatile uint_t lock_t;
+
+static inline void lock_init(lock_t *lock) {
+    *lock = 0;
+}
+
+static inline bool try_lock(lock_t *lock) {
+    return !test_and_set_bit(0, lock);
+}
+
+static inline void lock(lock_t *lock) {
+    while (!try_lock(lock)) {
+        schedule();
+    }
+}
+
+static inline void unlock(lock_t *lock) {
+    if (!test_and_clear_bit(0, lock)) {
+        panic("Unlock failed.\n");
+    }
+}
 
 #endif /* !__KERN_SYNC_SYNC_H__ */

@@ -2,13 +2,17 @@
 #include <clock.h>
 #include <console.h>
 #include <defs.h>
+#include <error.h>
 #include <kdebug.h>
 #include <memlayout.h>
 #include <mmu.h>
 #include <riscv.h>
+#include <sched.h>
 #include <stdio.h>
 #include <trap.h>
 #include <sbi.h>
+#include <syscall.h>
+#include <unistd.h>
 #include <vmm.h>
 
 #define TICK_NUM 100
@@ -98,7 +102,7 @@ void interrupt_handler(struct trapframe *tf){
 
             ticks++;
             if (ticks % TICK_NUM == 0) print_ticks();
-            /* Optional Lab3 demo shutdown; disabled for normal Lab4 runs. */
+            /* Optional Lab3 demo shutdown; disabled for normal Lab5 runs. */
 #ifdef LAB3_SHUTDOWN_AFTER
             if (ticks >= LAB3_SHUTDOWN_AFTER) sbi_shutdown();
 #endif
@@ -116,6 +120,7 @@ void interrupt_handler(struct trapframe *tf){
     }
 }
 
+//lab5 function1 YOUR CODE update exception_handler
 // 2413523 尤祺乐 负责exception_handler()实现
 void exception_handler(struct trapframe *tf) {
     switch (tf->cause) {
@@ -158,9 +163,27 @@ static inline void trap_dispatch(struct trapframe *tf) {
  * trap - handles or dispatches an exception/interrupt. if and when trap()
  * returns,
  * the code in kern/trap/trapentry.S restores the old CPU state saved in the
- * trapframe and then uses the iret instruction to return from the exception.
+ * trapframe and then uses the sret instruction to return from the exception.
  * */
 void trap(struct trapframe *tf) {
-    // dispatch based on what type of trap occurred
+    if (current == NULL) {
+        trap_dispatch(tf);
+        return;
+    }
+
+    struct trapframe *otf = current->tf;
+    current->tf = tf;
+    bool in_kernel = trap_in_kernel(tf);
+
     trap_dispatch(tf);
+
+    current->tf = otf;
+    if (!in_kernel) {
+        if (current->flags & PF_EXITING) {
+            do_exit(-E_KILLED);
+        }
+        if (current->need_resched) {
+            schedule();
+        }
+    }
 }

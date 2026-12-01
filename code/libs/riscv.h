@@ -271,11 +271,15 @@ lcr3(unsigned int cr3) {
     write_csr(satp, cr3 >> RISCV_PGSHIFT);
 }
 
-// Legacy Sv32 helper from Lab4; RV64 callers must construct an Sv39 satp.
 static inline void
-lsatp(unsigned int pgdir)
+lsatp(unsigned long pgdir)
 {
-  write_csr(satp, SATP32_MODE | (pgdir >> RISCV_PGSHIFT));
+#if __riscv_xlen == 64
+    write_csr(satp, ((unsigned long)SATP_MODE_SV39 << 60) |
+                    (pgdir >> RISCV_PGSHIFT));
+#else
+    write_csr(satp, SATP32_MODE | (pgdir >> RISCV_PGSHIFT));
+#endif
 }
 
 #endif

@@ -6,11 +6,20 @@
 
 void
 wakeup_proc(struct proc_struct *proc) {
-    assert(proc->state != PROC_ZOMBIE && proc->state != PROC_RUNNABLE);
-    proc->state = PROC_RUNNABLE;
+    assert(proc->state != PROC_ZOMBIE);
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    if (proc->state != PROC_RUNNABLE) {
+        proc->state = PROC_RUNNABLE;
+        proc->wait_state = 0;
+    } else {
+        warn("wakeup runnable process.\n");
+    }
+    local_intr_restore(intr_flag);
 }
 
 //LAB4 function3 2413523
+//lab4 请补充你在lab4中的代码
 
 // schedule - 从 proc_list 中挑选一个 PROC_RUNNABLE 的进程投入运行
 //   1. 当前是 idleproc：从链表头开始查找

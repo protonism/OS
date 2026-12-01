@@ -34,6 +34,17 @@
 // |       PPN[1]        |      PPN[0]     |Reserved|D|A|G|U|X|W|R|V|
 // +---------12----------+-----------------+--------+---------------+
 
+// PTE notes from the Lab5 skeleton.
+/*
+ * RV32Sv32 page table entry:
+ * | 31 10 | 9             7 | 6 | 5 | 4  1 | 0
+ *    PFN    reserved for SW   D   R   TYPE   V
+ *
+ * RV64Sv39 / RV64Sv48 page table entry:
+ * | 63           48 | 47 10 | 9             7 | 6 | 5 | 4  1 | 0
+ *   reserved for HW    PFN    reserved for SW   D   R   TYPE   V
+ */
+
 // Sv39 linear address structure
 // +-------9--------+-------9--------+--------9---------+----------12----------+
 // |      VPN2      |      VPN1      |       VPN0       |  Offset within Page  |
@@ -74,6 +85,7 @@
 #define NPTEENTRY           SV39_NENTRY    // page table entries per page table
 #define PTSIZE              SV39_PTSIZE    // bytes mapped by a page directory entry
 #define PTSHIFT             SV39_PTSHIFT    // log2(PTSIZE)
+#define PDSIZE              (PTSIZE * NPDEENTRY) // bytes mapped by a root directory entry
 #define PTXSHIFT            SV39_VPN0SHIFT    // offset of PTX in a linear address
 #define PDX0SHIFT           SV39_VPN1SHIFT    // offset of PDX in a linear address
 #define PDX1SHIFT           SV39_VPN2SHIFT

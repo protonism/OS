@@ -1,4 +1,5 @@
 //LAB4 function3 2413523
+//lab4 请补充你在lab4中的代码
 
 #include <riscv.h>
 

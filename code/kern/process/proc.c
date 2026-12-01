@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
+#include <unistd.h>
 
 /* ------------- process/thread mechanism design&implementation -------------
 (an simplified Linux process/thread mechanism )
@@ -98,6 +99,40 @@ get_proc_name(struct proc_struct *proc)
     return memcpy(name, proc->name, PROC_NAME_LEN);
 }
 
+// set_links - set the relation links of process
+static void
+set_links(struct proc_struct *proc)
+{
+    list_add(&proc_list, &(proc->list_link));
+    proc->yptr = NULL;
+    if ((proc->optr = proc->parent->cptr) != NULL)
+    {
+        proc->optr->yptr = proc;
+    }
+    proc->parent->cptr = proc;
+    nr_process++;
+}
+
+// remove_links - clean the relation links of process
+static void
+remove_links(struct proc_struct *proc)
+{
+    list_del(&(proc->list_link));
+    if (proc->optr != NULL)
+    {
+        proc->optr->yptr = proc->yptr;
+    }
+    if (proc->yptr != NULL)
+    {
+        proc->yptr->optr = proc->optr;
+    }
+    else
+    {
+        proc->parent->cptr = proc->optr;
+    }
+    nr_process--;
+}
+
 // get_pid - alloc a unique pid for process
 static int
 get_pid(void)
@@ -158,6 +193,13 @@ hash_proc(struct proc_struct *proc)
     list_add(hash_list + pid_hashfn(proc->pid), &(proc->hash_link));
 }
 
+// unhash_proc - delete proc from proc hash_list
+static void
+unhash_proc(struct proc_struct *proc)
+{
+    list_del(&(proc->hash_link));
+}
+
 // find_proc - find proc frome proc hash_list according to pid
 struct proc_struct *
 find_proc(int pid)
@@ -199,6 +241,30 @@ put_kstack(struct proc_struct *proc)
 }
 
 
+// setup_pgdir - alloc one page as PDT
+static int
+setup_pgdir(struct mm_struct *mm)
+{
+    struct Page *page;
+    if ((page = alloc_page()) == NULL)
+    {
+        return -E_NO_MEM;
+    }
+    pde_t *pgdir = page2kva(page);
+    memcpy(pgdir, boot_pgdir_va, PGSIZE);
+
+    mm->pgdir = pgdir;
+    return 0;
+}
+
+// put_pgdir - free the memory space of PDT
+static void
+put_pgdir(struct mm_struct *mm)
+{
+    free_page(kva2page(mm->pgdir));
+}
+
+//lab5 function4 YOUR CODE
 // do_exit - called by sys_exit
 //   1. call exit_mmap & put_pgdir & mm_destroy to free the almost all memory space of process
 //   2. set process' state as PROC_ZOMBIE, then call wakeup_proc(parent) to ask parent reclaim itself.
@@ -208,6 +274,29 @@ int do_exit(int error_code)
     panic("process exit!!.\n");
 }
 
+//lab5 function3 YOUR CODE
+
+#define __KERNEL_EXECVE(name, binary, size) ({           \
+    cprintf("kernel_execve: pid = %d, name = \"%s\".\n", \
+            current->pid, name);                         \
+    kernel_execve(name, binary, (size_t)(size));         \
+})
+
+#define KERNEL_EXECVE(x) ({                                    \
+    extern unsigned char _binary_obj___user_##x##_out_start[], \
+        _binary_obj___user_##x##_out_size[];                   \
+    __KERNEL_EXECVE(#x, _binary_obj___user_##x##_out_start,    \
+                    _binary_obj___user_##x##_out_size);        \
+})
+
+#define __KERNEL_EXECVE2(x, xstart, xsize) ({   \
+    extern unsigned char xstart[], xsize[];     \
+    __KERNEL_EXECVE(#x, xstart, (size_t)xsize); \
+})
+
+#define KERNEL_EXECVE2(x, xstart, xsize) __KERNEL_EXECVE2(x, xstart, xsize)
+
+//lab5 function2 YOUR CODE
 // init_main - the second kernel thread used to create user_main kernel threads
 static int
 init_main(void *arg)
@@ -221,6 +310,8 @@ init_main(void *arg)
 //LAB4 YOUR CODE PART 2
 // 2413073 thc
 
+//lab4 请补充你在lab4中的代码
+//lab5 function2 YOUR CODE update alloc_proc
 // 分配并初始化PCB - thc
 static struct proc_struct *alloc_proc(void){
     struct proc_struct *proc = kmalloc(sizeof(struct proc_struct)); // 为
@@ -247,6 +338,7 @@ static struct proc_struct *alloc_proc(void){
     return proc;
 }
 
+//lab5 function2 YOUR CODE
 // 真正在内核内存中分配一块空间给线程执行，并且设置好上下文以及中断帧 -- thc
 static void copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf){
     // 在新线程内核栈顶部预留 trapframe 空间
@@ -270,6 +362,7 @@ static void copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapfram
     proc->context.sp = (uintptr_t)proc->tf;
 }
 
+//lab5 function3 YOUR CODE update copy_mm
 // thc
 static int copy_mm(uint32_t clone_flags, struct proc_struct *proc) {
     assert(current->mm == NULL);
@@ -314,10 +407,8 @@ int do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf) {
 
     proc->pid = get_pid();
 
-    list_add(&proc_list, &proc->list_link);
+    set_links(proc);
     hash_proc(proc);
-
-    nr_process++;
 
     local_intr_restore(intr_flag);
 
@@ -337,6 +428,7 @@ bad_fork_cleanup_proc:
     goto fork_out;
 }
 
+//lab5 function2 YOUR CODE update kernel_thread
 // 创建内核线程，共享内核代码，堆内存，但是有自己的栈和寄存器执行状态 -- thc
 // int (*fn)(void *) - 函数指针
 int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags){
@@ -413,12 +505,8 @@ void proc_run(struct proc_struct *proc){
     {
         current = proc;
 
-        // 切换页表。next->pgdir 中保存的是页目录的物理地址。
-        // 注意：这里不能使用 riscv.h 中的 lsatp()，它是 Sv32 的遗留写法，
-        // 无法表达 Sv39 的 satp；因此参照 pmm.c 中 enable_paging() 的做法，
-        // 用 SATP_MODE_SV39（8）构造 satp 的 MODE 字段（位于最高位）。
-        write_csr(satp, ((uint64_t)SATP_MODE_SV39 << 60) |
-                        (next->pgdir >> RISCV_PGSHIFT));
+        // next->pgdir 保存页目录的物理地址。
+        lsatp(next->pgdir);
         flush_tlb(); // 写 satp 不会自动刷新 TLB，需显式 sfence.vma
 
         switch_to(&(prev->context), &(next->context));
