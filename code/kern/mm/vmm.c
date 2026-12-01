@@ -223,22 +223,41 @@ void exit_mmap(struct mm_struct *mm)
     }
 }
 
-bool copy_from_user(struct mm_struct *mm, void *dst, const void *src, size_t len, bool writable)
+// lab5 修改copy这两个函数 -lzs
+bool copy_from_user(struct mm_struct *mm, void *dst, const void *src,
+                    size_t len, bool writable)
 {
-    if (!user_mem_check(mm, (uintptr_t)src, len, writable))
-    {
+    // 从用户态读入内核，检查的是用户侧的 src
+    if (!user_mem_check(mm, (uintptr_t)src, len, writable)) {
         return 0;
     }
+
     memcpy(dst, src, len);
     return 1;
 }
 
 bool copy_to_user(struct mm_struct *mm, void *dst, const void *src, size_t len)
 {
-    if (!user_mem_check(mm, (uintptr_t)dst, len, 1))
-    {
+    // 写到用户态，先检查 dst 所在的区间是否允许写入
+    if (!user_mem_check(mm, (uintptr_t)dst, len, 1)) {
         return 0;
     }
+
+    // 再检查实际页表。退出码可能跨页，确认所有目标页可写后才复制
+    if (mm != NULL) {
+        const pte_t writable = PTE_V | PTE_U | PTE_W;
+        uintptr_t end = (uintptr_t)dst + len;
+
+        for (uintptr_t page = ROUNDDOWN((uintptr_t)dst, PGSIZE);
+             page < end; page += PGSIZE) {
+            // 0 表示只查询已有页表项
+            const pte_t *pte = get_pte(mm->pgdir, page, 0);
+            if (pte == NULL || (*pte & writable) != writable) {
+                return 0;
+            }
+        }
+    }
+
     memcpy(dst, src, len);
     return 1;
 }

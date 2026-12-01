@@ -1,72 +1,79 @@
 #include <defs.h>
 #include <unistd.h>
-#include <stdarg.h>
+// #include <stdarg.h> lab5 注释掉 -lzs
 #include <syscall.h>
 
-#define MAX_ARGS            5
+// #define MAX_ARGS lab5注释掉 -lzs           5
 
+
+//lab5 修改 static inline syscall() -lzs
 static inline int
-syscall(int64_t num, ...) {
-    va_list ap;
-    va_start(ap, num);
-    uint64_t a[MAX_ARGS];
-    int i, ret;
-    for (i = 0; i < MAX_ARGS; i ++) {
-        a[i] = va_arg(ap, uint64_t);
-    }
-    va_end(ap);
+syscall(uintptr_t num, uintptr_t arg0, uintptr_t arg1, uintptr_t arg2,
+        uintptr_t arg3, uintptr_t arg4)
+{
+    // Lab 5 的约定是 a0 放调用号，a1 到 a5 放参数
+    register uintptr_t a0 asm("a0") = num;
+    register uintptr_t a1 asm("a1") = arg0;
+    register uintptr_t a2 asm("a2") = arg1;
+    register uintptr_t a3 asm("a3") = arg2;
+    register uintptr_t a4 asm("a4") = arg3;
+    register uintptr_t a5 asm("a5") = arg4;
 
-    asm volatile (
-        "ld a0, %1\n"
-        "ld a1, %2\n"
-        "ld a2, %3\n"
-        "ld a3, %4\n"
-        "ld a4, %5\n"
-        "ld a5, %6\n"
-        "ecall\n"
-        "sd a0, %0"
-        : "=m" (ret)
-        : "m"(num), "m"(a[0]), "m"(a[1]), "m"(a[2]), "m"(a[3]), "m"(a[4])
-        :"memory");
-    return ret;
+    // +r 表示 a0 既是输入也是输出。memory 告诉编译器内核可能读写内存
+    asm volatile("ecall"
+                 : "+r"(a0)
+                 : "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5)
+                 : "memory");
+
+    return (int)a0;
+}
+
+// lab5 中syscall 接收一个调用号和五个参数。没有用到的参数位置填 0 -lzs
+int
+sys_exit(int64_t error_code)
+{
+    return syscall(SYS_exit, (uintptr_t)error_code, 0, 0, 0, 0);
 }
 
 int
-sys_exit(int64_t error_code) {
-    return syscall(SYS_exit, error_code);
+sys_fork(void)
+{
+    return syscall(SYS_fork, 0, 0, 0, 0, 0);
 }
 
 int
-sys_fork(void) {
-    return syscall(SYS_fork);
+sys_wait(int64_t pid, int *store)
+{
+    // 第一个参数是要等的 PID，第二个参数是接收退出码的地址
+    return syscall(SYS_wait, (uintptr_t)pid, (uintptr_t)store, 0, 0, 0);
 }
 
 int
-sys_wait(int64_t pid, int *store) {
-    return syscall(SYS_wait, pid, store);
+sys_yield(void)
+{
+    return syscall(SYS_yield, 0, 0, 0, 0, 0);
 }
 
 int
-sys_yield(void) {
-    return syscall(SYS_yield);
+sys_kill(int64_t pid)
+{
+    return syscall(SYS_kill, (uintptr_t)pid, 0, 0, 0, 0);
 }
 
 int
-sys_kill(int64_t pid) {
-    return syscall(SYS_kill, pid);
+sys_getpid(void)
+{
+    return syscall(SYS_getpid, 0, 0, 0, 0, 0);
 }
 
 int
-sys_getpid(void) {
-    return syscall(SYS_getpid);
+sys_putc(int64_t c)
+{
+    return syscall(SYS_putc, (uintptr_t)c, 0, 0, 0, 0);
 }
 
 int
-sys_putc(int64_t c) {
-    return syscall(SYS_putc, c);
-}
-
-int
-sys_pgdir(void) {
-    return syscall(SYS_pgdir);
+sys_pgdir(void)
+{
+    return syscall(SYS_pgdir, 0, 0, 0, 0, 0);
 }

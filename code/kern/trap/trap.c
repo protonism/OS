@@ -106,7 +106,10 @@ void interrupt_handler(struct trapframe *tf){
 #ifdef LAB3_SHUTDOWN_AFTER
             if (ticks >= LAB3_SHUTDOWN_AFTER) sbi_shutdown();
 #endif
-
+            // lab5: 用户进程可能一直忙循环。时钟打断 U 态时，申请重新调度 -lzs
+            if (current != NULL && !trap_in_kernel(tf)) {
+                current->need_resched = 1;
+            }
             break;
             // lab3实验只完成时钟相关中断，其它中断后续实验完成
         case IRQ_S_EXT: // 9, S 外部中断
@@ -123,6 +126,14 @@ void interrupt_handler(struct trapframe *tf){
 //lab5 function1 YOUR CODE update exception_handler
 // 2413523 尤祺乐 负责exception_handler()实现
 void exception_handler(struct trapframe *tf) {
+    // lab5 ：当前已支持用户态 ecall。其余用户异常先走统一退出路径 -lzs
+    if (!trap_in_kernel(tf) && tf->cause != CAUSE_USER_ECALL) {
+        print_trapframe(tf);
+        assert(current != NULL);
+        do_exit(-E_KILLED);
+        return;
+    }
+
     switch (tf->cause) {
         case CAUSE_ILLEGAL_INSTRUCTION:
             cprintf("Illegal instruction at %p\n", (void *)tf->epc);
@@ -143,9 +154,16 @@ void exception_handler(struct trapframe *tf) {
             }
             break;
 
-        default:
-            print_trapframe(tf);
+        // lab5 接上ecall入口 -lzs
+        case CAUSE_USER_ECALL:
+            tf->epc += 4;
+            syscall();
             break;
+
+        default:
+            // lab5 ：未处理的内核异常在这里停下，保留现场供排查 -lzs
+            print_trapframe(tf);
+            panic("unhandled kernel exception.\n");
     }
 }
 
@@ -178,12 +196,16 @@ void trap(struct trapframe *tf) {
     trap_dispatch(tf);
 
     current->tf = otf;
+    // lab5 ：在 trap() 返回用户态前处理调度和退出 -lzs
     if (!in_kernel) {
+        // 进程已有退出请求时，直接进入下面的退出分支
+        if (current->need_resched && !(current->flags & PF_EXITING)) {
+            schedule();
+        }
+
+        // schedule 可能切走当前进程。恢复后检查它有没有在此期间被 kill
         if (current->flags & PF_EXITING) {
             do_exit(-E_KILLED);
-        }
-        if (current->need_resched) {
-            schedule();
         }
     }
 }

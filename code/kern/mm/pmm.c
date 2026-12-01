@@ -6,6 +6,8 @@
 #include <memlayout.h>
 #include <mmu.h>
 #include <pmm.h>
+// lab5 添加头文件 -lzs
+#include <proc.h>
 #include <sbi.h>
 #include <stdio.h>
 #include <string.h>
@@ -669,4 +671,39 @@ static int get_pgtable_items(size_t left, size_t right, size_t start,
         return perm;
     }
     return 0;
+}
+
+// lab5 function1: 打印当前进程已映射的用户页 -lzs
+void
+print_pgdir(void)
+{
+    if (current == NULL || current->mm == NULL) {
+        return;
+    }
+
+    struct mm_struct *mm = current->mm;
+    list_entry_t *head = &mm->mmap_list;
+    const pte_t user_mapping = PTE_V | PTE_U;
+
+    cprintf("User page mappings for pid %d (VA -> PA):\n", current->pid);
+
+    // VMA 告诉我们用户地址区间，实际是否映射要查页表
+    for (list_entry_t *le = list_next(head); le != head; le = list_next(le)) {
+        struct vma_struct *vma = le2vma(le, list_link);
+
+        for (uintptr_t va = vma->vm_start; va < vma->vm_end; va += PGSIZE) {
+            // create 为 0，只查现有页表。跳过无效页和用户态不可访问的页
+            const pte_t *pte = get_pte(mm->pgdir, va, 0);
+            if (pte == NULL || (*pte & user_mapping) != user_mapping) {
+                continue;
+            }
+
+            // 权限从实际页表项读取。PTE_ADDR 提取物理页的起始地址
+            cprintf("  0x%lx -> 0x%lx  %c%c%c\n",
+                    (unsigned long)va, (unsigned long)PTE_ADDR(*pte),
+                    (*pte & PTE_R) ? 'r' : '-',
+                    (*pte & PTE_W) ? 'w' : '-',
+                    (*pte & PTE_X) ? 'x' : '-');
+        }
+    }
 }

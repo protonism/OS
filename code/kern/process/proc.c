@@ -269,10 +269,186 @@ put_pgdir(struct mm_struct *mm)
 //   1. call exit_mmap & put_pgdir & mm_destroy to free the almost all memory space of process
 //   2. set process' state as PROC_ZOMBIE, then call wakeup_proc(parent) to ask parent reclaim itself.
 //   3. call scheduler to switch to other process
-int do_exit(int error_code)
+
+
+// lab5 添加进程控制逻辑 -lzs
+int
+do_yield(void)
 {
-    panic("process exit!!.\n");
+    // 申请重新调度。trap() 在准备返回用户态时会检查这个标志
+    current->need_resched = 1;
+    return 0;
 }
+
+int
+do_kill(int pid)
+{
+    bool intr_flag;
+    int ret = -E_INVAL;
+
+    // 在同一个关中断区内完成查找、设置退出标志和必要的唤醒
+    local_intr_save(intr_flag);
+    struct proc_struct *proc = find_proc(pid);
+
+    // find_proc 已经拒绝了 PID 0（idle）和其他越界 PID
+    // init 负责回收孤儿进程，僵尸进程则已经退出
+    if (proc == NULL || proc == initproc || proc->state == PROC_ZOMBIE) {
+        goto out;
+    }
+    if (proc->flags & PF_EXITING) {
+        ret = -E_KILLED;
+        goto out;
+    }
+
+    // 记录退出请求，由目标进程在自己的执行上下文里调用 do_exit
+    proc->flags |= PF_EXITING;
+
+    // 可中断的等待可以提前结束，例如正在 wait 的进程需要醒来检查退出标志
+    if (proc->state == PROC_SLEEPING && (proc->wait_state & WT_INTERRUPTED)) {
+        wakeup_proc(proc);
+    }
+    ret = 0;
+
+out:
+    // 成功和失败共用出口，恢复进入临界区前的中断状态
+    local_intr_restore(intr_flag);
+    return ret;
+}
+
+int
+do_exit(int error_code)
+{
+    // idle 是调度器的兜底进程，init 负责接管孤儿进程
+    if (current == idleproc || current == initproc) {
+        panic("idleproc or initproc cannot exit.\n");
+    }
+
+    struct mm_struct *mm = current->mm;
+    if (mm != NULL) {
+        // CPU 还在使用当前页表，先切回内核页表，再释放旧页表
+        assert(mm_count(mm) > 0);
+        current->pgdir = boot_pgdir_pa;
+        lsatp(current->pgdir);
+        flush_tlb();
+        current->mm = NULL;
+
+        // 共享同一个 mm 的进程可能还在运行，最后一个引用负责释放
+        if (mm_count_dec(mm) == 0) {
+            exit_mmap(mm);  // 撤销用户映射，释放下级页表
+            put_pgdir(mm);  // 释放根页表
+            mm_destroy(mm); // 释放 VMA 和 mm 本身
+        }
+    }
+
+    // 保存退出码、更新进程树和唤醒父进程在同一个关中断区完成
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    current->exit_code = error_code;
+    current->state = PROC_ZOMBIE;
+
+    struct proc_struct *parent = current->parent;
+    if (parent != NULL && parent->state == PROC_SLEEPING &&
+        parent->wait_state == WT_CHILD) {
+        wakeup_proc(parent);
+    }
+
+    while (current->cptr != NULL) {
+        // 摘下当前进程的第一个孩子。optr 指向下一个更年长的兄弟
+        struct proc_struct *child = current->cptr;
+        current->cptr = child->optr;
+        if (current->cptr != NULL) {
+            current->cptr->yptr = NULL;
+        }
+
+        // 把这个孩子插到 init 的子链表头，修好两个方向的兄弟指针
+        child->parent = initproc;
+        child->yptr = NULL;
+        child->optr = initproc->cptr;
+        if (child->optr != NULL) {
+            child->optr->yptr = child;
+        }
+        initproc->cptr = child;
+
+        // 如果接管的孩子已经是僵尸，唤醒正在等待的 init 来回收
+        if (child->state == PROC_ZOMBIE && initproc->state == PROC_SLEEPING &&
+            initproc->wait_state == WT_CHILD) {
+            wakeup_proc(initproc);
+        }
+    }
+    local_intr_restore(intr_flag);
+
+    // 调度器只选可运行进程。僵尸执行到 schedule 后应当永远离开 CPU
+    schedule();
+    panic("do_exit: zombie process resumed.\n");
+}
+
+
+// lab5 function2: 等待子进程退出，并回收它留下的内核资源 -lzs
+int
+do_wait(int pid, int *code_store)
+{
+    if (pid < 0 || pid >= MAX_PID) {
+        return -E_BAD_PROC;
+    }
+
+    // NULL 表示只回收子进程。给了地址时，先检查它是否属于可写区间
+    if (code_store != NULL &&
+        !user_mem_check(current->mm, (uintptr_t)code_store, sizeof(*code_store), 1)) {
+        return -E_INVAL;
+    }
+
+    for (;;) {
+        bool intr_flag;
+        local_intr_save(intr_flag);
+
+        // do_kill 可能把我们从 WT_CHILD 唤醒，醒来后先处理退出请求
+        if (current->flags & PF_EXITING) {
+            local_intr_restore(intr_flag);
+            return do_exit(-E_KILLED);
+        }
+
+        // pid 为 0 等任意子进程，否则只等指定的直接子进程
+        struct proc_struct *child = (pid == 0) ? current->cptr : find_proc(pid);
+        if (child == NULL || child->parent != current) {
+            local_intr_restore(intr_flag);
+            return -E_BAD_PROC;
+        }
+
+        if (pid == 0) {
+            while (child != NULL && child->state != PROC_ZOMBIE) {
+                child = child->optr;
+            }
+        } else if (child->state != PROC_ZOMBIE) {
+            child = NULL;
+        }
+
+        if (child == NULL) {
+            // 确认没有僵尸和登记睡眠都在关中断区，避免错过子进程的唤醒
+            current->state = PROC_SLEEPING;
+            current->wait_state = WT_CHILD;
+            schedule();
+            local_intr_restore(intr_flag);
+            continue; // 唤醒只表示需要重新检查，可能是子进程退出，也可能是 kill
+        }
+
+        // 先写回退出码。写回失败时保留僵尸，允许父进程换个地址再等
+        if (code_store != NULL &&
+            !copy_to_user(current->mm, code_store, &child->exit_code, sizeof(*code_store))) {
+            local_intr_restore(intr_flag);
+            return -E_INVAL;
+        }
+
+        // 先解除 PID、全局链表和亲属关系的登记，再释放内核栈与 PCB
+        unhash_proc(child);
+        remove_links(child);
+        local_intr_restore(intr_flag);
+
+        put_kstack(child);
+        kfree(child);
+        return 0;
+    }
+}
+
 
 //lab5 function3 YOUR CODE
 
