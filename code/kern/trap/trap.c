@@ -126,6 +126,19 @@ void interrupt_handler(struct trapframe *tf){
 //lab5 function1 YOUR CODE update exception_handler
 // 2413523 尤祺乐 负责exception_handler()实现
 void exception_handler(struct trapframe *tf) {
+    // COW：写只读共享页触发缺页，交由 do_pgfault 判断并解除 COW。
+    // 用户态缺页以及内核态访问用户页（SSTATUS_SUM）时的缺页都从这里走；
+    // do_pgfault 只处理 COW，其他缺页仍按原有路径退出或 panic。
+    if (tf->cause == CAUSE_STORE_PAGE_FAULT ||
+        tf->cause == CAUSE_LOAD_PAGE_FAULT ||
+        tf->cause == CAUSE_FETCH_PAGE_FAULT) {
+        if (current != NULL && current->mm != NULL &&
+            do_pgfault(current->mm, tf->cause, tf->tval) == 0) {
+            // 页表已修复，返回后重新执行触发缺页的指令
+            return;
+        }
+    }
+
     // lab5 ：当前已支持用户态 ecall。其余用户异常先走统一退出路径 -lzs
     if (!trap_in_kernel(tf) && tf->cause != CAUSE_USER_ECALL) {
         print_trapframe(tf);

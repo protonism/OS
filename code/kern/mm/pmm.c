@@ -307,14 +307,13 @@ struct Page *get_page(pde_t *pgdir, uintptr_t la, pte_t **ptep_store)
 
 //lab5 function3 2413523
 // 按页复制父进程 [start, end) 的地址空间到子进程
-// 暂未实现 COW，share 参数保留但忽略：无论 share 为何值都复制物理页。
+// share=true：可写页采用 COW，父子共享同一物理页并都置为只读；
+// share=false：为子进程复制独立的物理页。
 int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
 {
     // 区间必须按页对齐，且位于用户地址空间内
     assert(start % PGSIZE == 0 && end % PGSIZE == 0);
     assert(USER_ACCESS(start, end));
-
-    (void)share;  // COW 尚未实现，共享分支暂不使用
 
     do {
         // 只查找父进程已有的页表项，不为其分配页表
@@ -325,17 +324,33 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
             uint32_t perm = *ptep & (PTE_R | PTE_W | PTE_X | PTE_U |
                                      PTE_G | PTE_A | PTE_D);
 
-            struct Page *newpage = alloc_page();
-            if (newpage == NULL) {
-                return -E_NO_MEM;
-            }
+            if (share) {
+                // COW：父子共享同一个物理页。父页若当前可写，先把父 PTE
+                // 改成只读并刷新父进程 TLB；子进程同样以只读权限映射。
+                // 已只读的页（例如上一次 fork 留下的 COW 页）直接共享。
+                uint32_t shared_perm = perm;
+                if (perm & PTE_W) {
+                    shared_perm = perm & ~PTE_W;
+                    *ptep = pte_create(page2ppn(page), shared_perm);
+                    tlb_invalidate(from, start);
+                }
+                // page_insert 会为共享页增加一次引用计数
+                if (page_insert(to, page, start, shared_perm) != 0) {
+                    return -E_NO_MEM;
+                }
+            } else {
+                struct Page *newpage = alloc_page();
+                if (newpage == NULL) {
+                    return -E_NO_MEM;
+                }
 
-            // 先完整复制整页内容，再在子进程页表中建立新映射
-            memcpy(page2kva(newpage), page2kva(page), PGSIZE);
-            if (page_insert(to, newpage, start, perm) != 0) {
-                // 映射失败时新页引用计数仍为 0，可直接归还
-                free_page(newpage);
-                return -E_NO_MEM;
+                // 先完整复制整页内容，再在子进程页表中建立新映射
+                memcpy(page2kva(newpage), page2kva(page), PGSIZE);
+                if (page_insert(to, newpage, start, perm) != 0) {
+                    // 映射失败时新页引用计数仍为 0，可直接归还
+                    free_page(newpage);
+                    return -E_NO_MEM;
+                }
             }
         }
         start += PGSIZE;

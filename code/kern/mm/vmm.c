@@ -205,7 +205,8 @@ out:
 //lab5 function3 2413523
 // 按 vma 粒度复制父进程的地址空间
 // 遍历父进程按地址有序的 vma 链表，为每个 vma 复制一份挂到子进程的 mm，
-// 再调用 copy_range 复制该区间内的页面映射。暂未实现 COW，share 传 0。
+// 再调用 copy_range 复制该区间内的页面映射。可写 VMA 使用 COW 共享只读页，
+// 只读 VMA 直接复制物理页。
 int dup_mmap(struct mm_struct *to, struct mm_struct *from)
 {
     assert(to != NULL && from != NULL);
@@ -224,16 +225,94 @@ int dup_mmap(struct mm_struct *to, struct mm_struct *from)
         }
         insert_vma_struct(to, new_vma);
 
+        // 可写 VMA 走 COW；只读 VMA（如代码段）仍复制独立物理页。
         // 先挂 vma 再复制页面：copy_range 失败时，调用方对子进程执行
         // exit_mmap() 仍能通过 vma 找到并释放已复制的部分页面
+        bool share = (vma->vm_flags & VM_WRITE) != 0;
         int ret = copy_range(to->pgdir, from->pgdir,
-                             vma->vm_start, vma->vm_end, 0);
+                             vma->vm_start, vma->vm_end, share);
         if (ret != 0) {
             return ret;
         }
     }
 
     return 0;
+}
+
+// do_cowfault - 处理一次写时复制缺页 -lzs
+// ptep 指向 addr 所在页在 mm 页表中当前有效的只读 PTE。
+static int
+do_cowfault(struct mm_struct *mm, struct vma_struct *vma, uintptr_t addr, pte_t *ptep)
+{
+    assert(mm != NULL && vma != NULL && ptep != NULL);
+    assert(addr >= vma->vm_start && addr < vma->vm_end);
+    assert((*ptep & (PTE_V | PTE_W)) == PTE_V);
+
+    struct Page *old_page = pte2page(*ptep);
+    // 私有副本必须可写；R/X/U/G/A/D 等权限位保持不变
+    uint32_t perm = *ptep & (PTE_R | PTE_X | PTE_U | PTE_G | PTE_A | PTE_D);
+
+    // 只剩当前进程映射这一页：没有别的进程能观察到写入，
+    // 无需复制，直接恢复写权限
+    if (page_ref(old_page) == 1) {
+        *ptep = pte_create(page2ppn(old_page), perm | PTE_W);
+        tlb_invalidate(mm->pgdir, addr);
+        return 0;
+    }
+
+    // 仍有其他进程共享该页：复制一份私有页替换当前映射
+    struct Page *new_page = alloc_page();
+    if (new_page == NULL) {
+        return -E_NO_MEM;
+    }
+    memcpy(page2kva(new_page), page2kva(old_page), PGSIZE);
+
+    // page_insert 会摘除旧的只读映射（旧页引用计数减 1，减到 0 则释放），
+    // 同时为新页建立可写映射并把它的引用计数加 1
+    if (page_insert(mm->pgdir, new_page, addr, perm | PTE_W) != 0) {
+        free_page(new_page);
+        return -E_NO_MEM;
+    }
+
+    return 0;
+}
+
+// do_pgfault - 本实验只处理 COW 写缺页 -lzs
+// 其余类型的缺页（如页不存在、只读 VMA 被写）直接返回错误。
+int
+do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
+{
+    if (mm == NULL) {
+        return -E_INVAL;
+    }
+
+    struct vma_struct *vma = find_vma(mm, addr);
+    if (vma == NULL || addr < vma->vm_start || addr >= vma->vm_end) {
+        return -E_INVAL;
+    }
+
+    // COW 只可能由写操作触发
+    if (error_code != CAUSE_STORE_PAGE_FAULT) {
+        return -E_INVAL;
+    }
+    // 只读 VMA（如代码段）的写缺页不是 COW
+    if ((vma->vm_flags & VM_WRITE) == 0) {
+        return -E_INVAL;
+    }
+
+    // 只查询页表，不为缺页地址分配页表；必须是用户可访问的有效页，
+    // 否则不属于 COW，也不能在这里修复
+    pte_t *ptep = get_pte(mm->pgdir, addr, 0);
+    if (ptep == NULL || (*ptep & (PTE_V | PTE_U)) != (PTE_V | PTE_U)) {
+        return -E_INVAL;
+    }
+
+    // 已经是可写页，说明不是 COW 缺页
+    if (*ptep & PTE_W) {
+        return 0;
+    }
+
+    return do_cowfault(mm, vma, addr, ptep);
 }
 
 
@@ -283,7 +362,20 @@ bool copy_to_user(struct mm_struct *mm, void *dst, const void *src, size_t len)
         for (uintptr_t page = ROUNDDOWN((uintptr_t)dst, PGSIZE);
              page < end; page += PGSIZE) {
             // 0 表示只查询已有页表项
-            const pte_t *pte = get_pte(mm->pgdir, page, 0);
+            pte_t *pte = get_pte(mm->pgdir, page, 0);
+            if (pte == NULL || (*pte & PTE_V) == 0) {
+                return 0;
+            }
+
+            // 内核写用户内存走的是 S 态直接访问，不会经过用户态缺页处理，
+            // 因此遇到 COW 只读页必须先手动解除 COW
+            if ((*pte & PTE_W) == 0) {
+                if (do_pgfault(mm, CAUSE_STORE_PAGE_FAULT, page) != 0) {
+                    return 0;
+                }
+                pte = get_pte(mm->pgdir, page, 0);
+            }
+
             if (pte == NULL || (*pte & writable) != writable) {
                 return 0;
             }
