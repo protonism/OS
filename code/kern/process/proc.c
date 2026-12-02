@@ -784,10 +784,59 @@ static void copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapfram
     proc->context.sp = (uintptr_t)proc->tf;
 }
 
-//lab5 function3 YOUR CODE update copy_mm
-// thc
+//lab5 function3 2413523 update copy_mm
+// 为新进程建立地址空间
+// CLONE_VM 表示线程共享父进程的 mm；否则普通 fork 需要复制一份独立的 mm。
 static int copy_mm(uint32_t clone_flags, struct proc_struct *proc) {
-    assert(current->mm == NULL);
+    struct mm_struct *mm, *oldmm = current->mm;
+
+    // 1. 共享地址空间（线程）：直接复用父进程的 mm，只增加引用计数。
+    //    kernel_thread 从内核线程发起时 oldmm 为 NULL，继续使用内核页表。
+    if (clone_flags & CLONE_VM) {
+        mm = oldmm;
+        if (mm != NULL) {
+            mm_count_inc(mm);
+        }
+        proc->mm = mm;
+        proc->pgdir = (mm == NULL) ? boot_pgdir_pa : PADDR(mm->pgdir);
+        return 0;
+    }
+
+    // 2. 内核线程没有用户地址空间需要复制
+    if (oldmm == NULL) {
+        proc->mm = NULL;
+        proc->pgdir = boot_pgdir_pa;
+        return 0;
+    }
+
+    // 3. 普通 fork：新建 mm 和独立的根页表，再复制 vma 与页面
+    if ((mm = mm_create()) == NULL) {
+        return -E_NO_MEM;
+    }
+    if (setup_pgdir(mm) != 0) {
+        mm_destroy(mm);
+        return -E_NO_MEM;
+    }
+
+    // 复制期间持有父进程的 mm 锁，避免父进程同时修改 vma 或页表；
+    // 共享分支不复制映射，无需加锁。
+    lock_mm(oldmm);
+    int ret = dup_mmap(mm, oldmm);
+    unlock_mm(oldmm);
+
+    if (ret != 0) {
+        // dup_mmap 可能已复制了部分映射，按 exec 失败路径完整撤销
+        exit_mmap(mm);
+        put_pgdir(mm);
+        mm_destroy(mm);
+        return ret;
+    }
+
+    // 新 mm 的引用计数由 0 变为 1，归子进程所有
+    mm_count_inc(mm);
+    proc->mm = mm;
+    // satp 需要根页表的物理地址
+    proc->pgdir = PADDR(mm->pgdir);
     return 0;
 }
 

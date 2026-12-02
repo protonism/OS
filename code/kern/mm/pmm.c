@@ -305,7 +305,44 @@ struct Page *get_page(pde_t *pgdir, uintptr_t la, pte_t **ptep_store)
     return NULL;
 }
 
-//lab5 function3 YOUR CODE
+//lab5 function3 2413523
+// 按页复制父进程 [start, end) 的地址空间到子进程
+// 暂未实现 COW，share 参数保留但忽略：无论 share 为何值都复制物理页。
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
+{
+    // 区间必须按页对齐，且位于用户地址空间内
+    assert(start % PGSIZE == 0 && end % PGSIZE == 0);
+    assert(USER_ACCESS(start, end));
+
+    (void)share;  // COW 尚未实现，共享分支暂不使用
+
+    do {
+        // 只查找父进程已有的页表项，不为其分配页表
+        pte_t *ptep = get_pte(from, start, 0);
+        if (ptep != NULL && (*ptep & PTE_V)) {
+            struct Page *page = pte2page(*ptep);
+            // 只继承原页的权限位；PTE_V 由 page_insert 负责补上
+            uint32_t perm = *ptep & (PTE_R | PTE_W | PTE_X | PTE_U |
+                                     PTE_G | PTE_A | PTE_D);
+
+            struct Page *newpage = alloc_page();
+            if (newpage == NULL) {
+                return -E_NO_MEM;
+            }
+
+            // 先完整复制整页内容，再在子进程页表中建立新映射
+            memcpy(page2kva(newpage), page2kva(page), PGSIZE);
+            if (page_insert(to, newpage, start, perm) != 0) {
+                // 映射失败时新页引用计数仍为 0，可直接归还
+                free_page(newpage);
+                return -E_NO_MEM;
+            }
+        }
+        start += PGSIZE;
+    } while (start != 0 && start < end);
+
+    return 0;
+}
 
 
 //lab4 请补充你在lab4中的代码

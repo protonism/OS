@@ -202,7 +202,39 @@ out:
     return ret;
 }
 
-//lab5 function3 YOUR CODE
+//lab5 function3 2413523
+// 按 vma 粒度复制父进程的地址空间
+// 遍历父进程按地址有序的 vma 链表，为每个 vma 复制一份挂到子进程的 mm，
+// 再调用 copy_range 复制该区间内的页面映射。暂未实现 COW，share 传 0。
+int dup_mmap(struct mm_struct *to, struct mm_struct *from)
+{
+    assert(to != NULL && from != NULL);
+
+    list_entry_t *list = &(from->mmap_list);
+
+    for (list_entry_t *le = list_next(list); le != list; le = list_next(le)) {
+        struct vma_struct *vma = le2vma(le, list_link);
+
+        // 区间与权限原样复制；insert_vma_struct 会按 vm_start 排序插入，
+        // 并检查与相邻 vma 是否重叠，保证子进程的地址空间合法且有序
+        struct vma_struct *new_vma =
+            vma_create(vma->vm_start, vma->vm_end, vma->vm_flags);
+        if (new_vma == NULL) {
+            return -E_NO_MEM;
+        }
+        insert_vma_struct(to, new_vma);
+
+        // 先挂 vma 再复制页面：copy_range 失败时，调用方对子进程执行
+        // exit_mmap() 仍能通过 vma 找到并释放已复制的部分页面
+        int ret = copy_range(to->pgdir, from->pgdir,
+                             vma->vm_start, vma->vm_end, 0);
+        if (ret != 0) {
+            return ret;
+        }
+    }
+
+    return 0;
+}
 
 
 
