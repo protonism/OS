@@ -81,6 +81,16 @@ sys_fork(uint64_t arg[])
     return do_fork(0, tf->gpr.sp, tf); // flags 为 0，走普通 fork
 }
 
+// -- thc
+// SYS_exec: a1=name, a2=name length, a3=ELF bytes, a4=ELF size.
+// do_execve validates the source ranges before accessing them.
+static int
+sys_exec(uint64_t arg[])
+{
+    return do_execve((const char *)(uintptr_t)arg[0], (size_t)arg[1],
+                     (unsigned char *)(uintptr_t)arg[2], (size_t)arg[3]);
+}
+
 static int
 sys_putc(uint64_t arg[])
 {
@@ -104,6 +114,7 @@ static int (*const syscalls[])(uint64_t arg[]) = {
     [SYS_exit] = sys_exit,
     [SYS_wait] = sys_wait,
     [SYS_fork] = sys_fork,
+    [SYS_exec] = sys_exec,
     [SYS_putc] = sys_putc,
     [SYS_pgdir] = sys_pgdir,
 };

@@ -472,15 +472,260 @@ do_wait(int pid, int *code_store)
 
 #define KERNEL_EXECVE2(x, xstart, xsize) __KERNEL_EXECVE2(x, xstart, xsize)
 
-//lab5 function2 YOUR CODE
-// init_main - the second kernel thread used to create user_main kernel threads
-static int
-init_main(void *arg)
+// Lab5 function2: construct a new user address space, independently of current->mm. -- 2413073 thc 
+static int load_icode(const unsigned char *binary, size_t size, 
+    struct mm_struct **mm_store, uintptr_t *entry_store) 
 {
-    cprintf("this initproc, pid = %d, name = \"%s\"\n", current->pid, get_proc_name(current));
-    cprintf("To U: \"%s\".\n", (const char *)arg);
-    cprintf("To U: \"en.., Bye, Bye. :)\"\n");
+    struct elfhdr elf;
+    if (size < sizeof(elf)) {
+        return -E_INVAL_ELF;
+    }
+    memcpy(&elf, binary, sizeof(elf));
+
+    // The Lab5 user programs are little-endian RV64 executable ELF files.
+    if (elf.e_magic != ELF_MAGIC || elf.e_elf[0] != 2 ||
+        elf.e_elf[1] != 1 || elf.e_elf[2] != 1 ||
+        elf.e_type != 2 || elf.e_machine != 243 ||
+        elf.e_phentsize != sizeof(struct proghdr) || elf.e_phnum == 0 ||
+        elf.e_phoff > size || elf.e_phnum > (size - elf.e_phoff) / sizeof(struct proghdr)) {
+        return -E_INVAL_ELF;
+    }
+
+    int ret = -E_NO_MEM;
+    struct mm_struct *mm = mm_create();
+    if (mm == NULL) {
+        return ret;
+    }
+    if (setup_pgdir(mm) != 0) {
+        goto bad_mm;
+    }
+
+    bool entry_valid = 0;
+    const uintptr_t stack_bottom = USTACKTOP - USTACKSIZE;
+    for (size_t i = 0; i < elf.e_phnum; i++) {
+        struct proghdr ph;
+        memcpy(&ph, binary + elf.e_phoff + i * sizeof(ph), sizeof(ph));
+        if (ph.p_type != ELF_PT_LOAD) {
+            continue;
+        }
+        ret = -E_INVAL_ELF;
+        if (ph.p_filesz > ph.p_memsz || ph.p_offset > size ||
+            ph.p_filesz > size - ph.p_offset) {
+            goto bad_pgdir;
+        }
+        if (ph.p_memsz == 0) {
+            continue;
+        }
+        if (ph.p_va < USERBASE || ph.p_va >= stack_bottom ||
+            ph.p_memsz > stack_bottom - ph.p_va) {
+            goto bad_pgdir;
+        }
+
+        uintptr_t start = ROUNDDOWN(ph.p_va, PGSIZE);
+        uintptr_t end = ROUNDUP(ph.p_va + ph.p_memsz, PGSIZE);
+        uintptr_t file_end = ph.p_va + ph.p_filesz;
+
+        // mm_map expects non-overlapping, page-aligned VMAs. Check the whole
+        // range first (find_vma alone only detects a VMA containing start).
+        list_entry_t *list = &mm->mmap_list, *le = list;
+        while ((le = list_next(le)) != list) {
+            struct vma_struct *vma = le2vma(le, list_link);
+            if (start < vma->vm_end && end > vma->vm_start) {
+                goto bad_pgdir;
+            }
+        }
+
+        uint32_t vm_flags = 0, perm = PTE_U;
+        if (ph.p_flags & ELF_PF_R) {
+            vm_flags |= VM_READ;
+            perm |= PTE_R;
+        }
+        if (ph.p_flags & ELF_PF_W) {
+            // Sv39 does not allow a writable leaf without read permission.
+            vm_flags |= VM_READ | VM_WRITE;
+            perm |= PTE_R | PTE_W;
+        }
+        if (ph.p_flags & ELF_PF_X) {
+            vm_flags |= VM_EXEC;
+            perm |= PTE_X;
+        }
+        if (vm_flags == 0) {
+            goto bad_pgdir;
+        }
+        if ((ret = mm_map(mm, start, end - start, vm_flags, NULL)) != 0) {
+            goto bad_pgdir;
+        }
+
+        // Allocate every page touched by p_memsz, clear it, then copy only
+        // the file-backed intersection. This also handles partial-page BSS.
+        for (uintptr_t va = start; va < end; va += PGSIZE) {
+            struct Page *page = pgdir_alloc_page(mm->pgdir, va, perm);
+            if (page == NULL) {
+                ret = -E_NO_MEM;
+                goto bad_pgdir;
+            }
+            unsigned char *kva = page2kva(page);
+            memset(kva, 0, PGSIZE);
+            uintptr_t lo = va > ph.p_va ? va : ph.p_va;
+            uintptr_t hi = va + PGSIZE < file_end ? va + PGSIZE : file_end;
+            if (lo < hi) {
+                memcpy(kva + (lo - va), binary + ph.p_offset + (lo - ph.p_va), hi - lo);
+            }
+        }
+        if ((vm_flags & VM_EXEC) && elf.e_entry >= ph.p_va &&
+            elf.e_entry < ph.p_va + ph.p_memsz) {
+            entry_valid = 1;
+        }
+    }
+
+    if (!entry_valid) {
+        ret = -E_INVAL_ELF;
+        goto bad_pgdir;
+    }
+
+    // Lab5 has no demand-paged user stack yet. Reserve the full stack and
+    // eagerly map its usable pages, leaving the lowest page as a guard.
+    if ((ret = mm_map(mm, stack_bottom, USTACKSIZE,
+                      VM_READ | VM_WRITE | VM_STACK, NULL)) != 0) {
+        goto bad_pgdir;
+    }
+    for (uintptr_t va = stack_bottom + PGSIZE; va < USTACKTOP; va += PGSIZE) {
+        struct Page *page = pgdir_alloc_page(mm->pgdir, va, PTE_U | PTE_R | PTE_W);
+        if (page == NULL) {
+            ret = -E_NO_MEM;
+            goto bad_pgdir;
+        }
+        memset(page2kva(page), 0, PGSIZE);
+    }
+
+    *mm_store = mm;
+    *entry_store = elf.e_entry;
     return 0;
+
+bad_pgdir:
+    exit_mmap(mm);
+    put_pgdir(mm);
+bad_mm:
+    mm_destroy(mm);
+    return ret;
+}
+
+// Validate both the declared memory range and actual readable user pages.
+static bool exec_source_check(struct mm_struct *mm, const void *src, size_t len)
+{
+    uintptr_t start = (uintptr_t)src;
+    if (len == 0 || start + len < start || !user_mem_check(mm, start, len, 0)) {
+        return 0;
+    }
+    if (mm != NULL) {
+        for (uintptr_t va = ROUNDDOWN(start, PGSIZE); va < start + len; va += PGSIZE) {
+            pte_t *pte = get_pte(mm->pgdir, va, 0);
+            if (pte == NULL || (*pte & (PTE_V | PTE_U | PTE_R)) != (PTE_V | PTE_U | PTE_R)) {
+                return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+// Replace the current image only after its new address space is complete.
+int do_execve(const char *name, size_t len, unsigned char *binary, size_t size)
+{
+    struct mm_struct *old_mm = current->mm, *mm;
+    uintptr_t entry;
+    char local_name[PROC_NAME_LEN + 1] = {0};
+    if (len > PROC_NAME_LEN) {
+        len = PROC_NAME_LEN;
+    }
+    if (!exec_source_check(old_mm, name, len) ||
+        !exec_source_check(old_mm, binary, size)) {
+        return -E_INVAL;
+    }
+    memcpy(local_name, name, len);
+
+    int ret = load_icode(binary, size, &mm, &entry);
+    if (ret != 0) {
+        return ret;
+    }
+
+    // The syscall runs with interrupts disabled. kernel_execve uses the
+    // same convention before calling here from a kernel thread.
+    mm_count_inc(mm);
+    current->mm = mm;
+    current->pgdir = PADDR(mm->pgdir);
+    lsatp(current->pgdir);
+    flush_tlb();
+    if (old_mm != NULL && mm_count_dec(old_mm) == 0) {
+        exit_mmap(old_mm);
+        put_pgdir(old_mm);
+        mm_destroy(old_mm);
+    }
+
+    struct trapframe *tf = current->tf;
+    assert(tf != NULL);
+    memset(tf, 0, sizeof(*tf));
+    tf->gpr.sp = USTACKTOP;
+    tf->epc = entry;
+    // sret selects U mode (SPP=0) and enables interrupts from SPIE.
+    tf->status = (read_csr(sstatus) | SSTATUS_SPIE | SSTATUS_SUM)
+                 & ~(SSTATUS_SPP | SSTATUS_SIE);
+    set_proc_name(current, local_name);
+    asm volatile("fence.i" ::: "memory");
+    return 0;
+}
+
+// S-mode ecall is reserved for the SBI. Enter the same exec implementation
+// directly, then use the existing trap return path to enter U mode.
+static int kernel_execve(const char *name, unsigned char *binary, size_t size){
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    int ret = do_execve(name, strlen(name), binary, size);
+    if (ret == 0) {
+        forkrets(current->tf);
+        panic("kernel_execve: returned from user entry.\n");
+    }
+    local_intr_restore(intr_flag);
+    return ret;
+}
+
+static int user_main(void *arg){
+#if defined(TEST) && defined(TESTSTART) && defined(TESTSIZE)
+    int ret = KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE);
+#else
+    int ret = KERNEL_EXECVE(hello);
+#endif
+    panic("user_main: kernel_execve failed: %d.\n", ret);
+}
+
+// init_main creates the first user process and reaps all its descendants.
+static int init_main(void *arg){
+    size_t free_before = nr_free_pages(), allocated_before = kallocated();
+    if (kernel_thread(user_main, NULL, 0) <= 0) {
+        panic("create user_main failed.\n");
+    }
+    int ret;
+    while ((ret = do_wait(0, NULL)) == 0) {
+        // Reap children until none remain; do_wait blocks when necessary.
+    }
+    assert(ret == -E_BAD_PROC);
+    cprintf("all user-mode processes have quit.\n");
+    assert(current == initproc && initproc->cptr == NULL);
+    assert(nr_process == 2);
+    assert(list_next(&proc_list) == &initproc->list_link);
+    assert(list_prev(&proc_list) == &initproc->list_link);
+    assert(nr_free_pages() == free_before);
+    assert(kallocated() == allocated_before);
+    cprintf("init check memory pass.\n");
+
+    // init is permanent; after reaping its last child, let idle run.
+    while (1) {
+        bool intr_flag;
+        local_intr_save(intr_flag);
+        current->state = PROC_SLEEPING;
+        current->wait_state = WT_CHILD;
+        schedule();
+        local_intr_restore(intr_flag);
+    }
 }
 
 //LAB4 YOUR CODE PART 2
@@ -494,6 +739,7 @@ static struct proc_struct *alloc_proc(void){
     
     if (proc == NULL) return NULL;
 
+    // Also initializes Lab5 fields: exit_code, wait_state, cptr, yptr, optr.
     memset(proc, 0, sizeof(struct proc_struct));
 
     proc->state = PROC_UNINIT; // 标记未初始化
@@ -652,7 +898,7 @@ void proc_init(void){
     current = idleproc;
 
     // 创建 initproc，但不立即执行它
-    int pid = kernel_thread(init_main, "Hello world!!", 0);
+    int pid = kernel_thread(init_main, NULL, 0);
 
     if (pid <= 0) panic("create init_main failed.\n");
 
