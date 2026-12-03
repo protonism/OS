@@ -697,8 +697,15 @@ static int user_main(void *arg){
     panic("user_main: kernel_execve failed: %d.\n", ret);
 }
 
+#ifdef TEST_COW
+void check_cow(void);
+#endif
+
 // init_main creates the first user process and reaps all its descendants.
 static int init_main(void *arg){
+#ifdef TEST_COW
+    check_cow();
+#endif
     // Count free space in both allocators before starting the user process.
     size_t free_before = nr_free_pages() * PGSIZE + kmalloc_free_bytes();
 

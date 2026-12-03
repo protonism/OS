@@ -171,7 +171,7 @@ tf->gpr.a0 = (uintptr_t)syscalls[num](args);
 
 1. `sys_wait()` 在把机器字窄化为 `int` 前检查 PID 上界，避免越界调用被截断为合法 PID。`do_wait()` 再检查直接父子关系以及可选的写回地址。
 2. `pid == 0` 时沿 `cptr → optr` 寻找僵尸。指定 PID 时查询哈希表并检查该子进程的状态。存在可等待的子进程但没有找到僵尸时，在关中断区内设置 `PROC_SLEEPING` 和 `WT_CHILD`，调用 `schedule()`，恢复后重新查找。
-3. `copy_to_user()` 先通过 `user_mem_check()` 检查 VMA 写权限，再检查目标覆盖的每一页都具有 `PTE_V | PTE_U | PTE_W`。地址跨页时先检查完整范围再复制。
+3. `copy_to_user()` 先通过 `user_mem_check()` 检查整个目标区间的 VMA 写权限，再逐页按需解除 COW，并确认覆盖的页均具有 `PTE_V | PTE_U | PTE_W` 后才复制数据。COW 写回路径见第 4.5.2 节。
 4. 回写成功或无需回写时，依次调用 `unhash_proc()` 和 `remove_links()`，随后调用 `put_kstack()` 和 `kfree()` 释放内核栈和 PCB，返回 `0`。
 
 源码位置见 [proc.c](../code/kern/process/proc.c) 和 [vmm.c](../code/kern/mm/vmm.c)。
@@ -217,6 +217,65 @@ tf->gpr.a0 = (uintptr_t)syscalls[num](args);
 
 ### 4.5 Challenge 1　写时复制（COW）
 
+#### 4.5.1 fork 时建立共享映射
+
+普通 `fork()` 为父子进程保留独立的地址空间，使子进程能读取 fork 时的内容，后续的写入只影响写入方。仍有多个映射的页在首次被写入时才分配副本。`do_fork()` 通过 `copy_mm()` 为子进程建立 `mm` 和根页表，在父 `mm` 锁内调用 `dup_mmap()`，逐个复制 VMA 的区间和权限。
+
+对于带 `VM_WRITE` 的 VMA，`copy_range()` 逐页检查并只处理有效映射。它清除父 PTE 的 `PTE_W` 并刷新对应的 TLB 项，再通过 `page_insert()` 让子 PTE 以相同的只读权限指向原物理页，页引用计数加一。已经处于 COW 状态的页可以继续共享。VMA 保留 `VM_WRITE`，表示该范围具有逻辑写权限。PTE 暂时只读，使 CPU 在首次写入时触发异常。真正只读的 VMA（如程序代码段）采用独立物理页复制并继承原权限。用户栈底等未映射页保持空缺。
+
+`CLONE_VM` 分支复用同一份 `mm` 和页表，只增加 `mm_count`。普通 fork 中的 `page_ref` 记录指向某个用户数据页的有效叶子映射数，两者分别控制地址空间和物理数据页的生命周期。源码见 [proc.c](../code/kern/process/proc.c)、[vmm.c](../code/kern/mm/vmm.c) 和 [pmm.c](../code/kern/mm/pmm.c)。
+
+#### 4.5.2 写缺页与内核写回
+
+用户态写共享页触发 `CAUSE_STORE_PAGE_FAULT`。`exception_handler()` 将异常类型和 `tf->tval` 中的故障地址交给 `do_pgfault()`。只有地址落在带 `VM_WRITE` 的 VMA 内，且已有的用户叶子页满足 `PTE_V | PTE_U | PTE_R` 并清除了 `PTE_W`，才进入 `do_cowfault()`。已可写页上的异常返回 `-E_INVAL`，避免在页表未修复时反复重试同一条指令。
+
+- **仍有共享者（`page_ref > 1`）**。分配一页，复制原页的全部 `PGSIZE` 字节，再用 `page_insert()` 把写入方的映射替换为可写副本。新页引用计数为 1，原页引用计数减一，其他映射继续读取原页。
+- **仅剩当前映射（`page_ref == 1`）**。在原物理页上恢复 `PTE_W`，无需分配或复制。两条成功路径都会在页表更新后刷新 TLB，`epc` 保持在故障指令处，返回用户态重试该次写入。
+
+`waitpid()` 的退出码也可能落在 COW 页上。`copy_to_user()` 先验证整个目标区间允许写入，再逐页通过 `do_pgfault()` 解除 COW 并重新检查页表，所有页都可写后才执行 `memcpy()`。跨页处理在后续页失败时，目标数据尚未写入，前面的页可能已完成拆分。`do_wait()` 在写回成功后才撤销僵尸进程的登记，因此写回失败时，父进程可以换一个合法地址重试。源码见 [trap.c](../code/kern/trap/trap.c)、[vmm.c](../code/kern/mm/vmm.c) 和 [proc.c](../code/kern/process/proc.c)。
+
+#### 4.5.3 物理页状态与转换
+
+以一个用户物理数据页 `P` 为观察对象。`n = page_ref(P)`，表中的 `PTE_W` 描述仍指向该页的用户叶子映射。共享页发生写入时，状态图跟踪原页 `P`，写入方另外获得一页处于 `W` 状态的私有副本。
+
+| 状态 | VMA 与页表权限 | 引用计数 |
+|------|----------------|----------|
+| `W` 私有可写 | `VM_WRITE` 有效，`PTE_W = 1` | `n = 1` |
+| `S` 共享 COW | `VM_WRITE` 有效，所有映射的 `PTE_W = 0` | `n ≥ 2` |
+| `L` 独占 COW | `VM_WRITE` 有效，最后一个映射的 `PTE_W = 0` | `n = 1` |
+| `R` 真正只读 | `VM_WRITE` 未设置，`PTE_W = 0` | 本实现为 `n = 1` |
+| `F` 已回收 | 该页的用户映射已撤销 | `n = 0` |
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    state "W 私有可写" as W
+    state "S 共享 COW" as S
+    state "L 独占 COW" as L
+    state "R 真正只读" as R
+    state "F 已回收" as F
+    W --> S: fork 后引用数为 2
+    L --> S: fork 后引用数为 2
+    S --> S: 再次 fork，或减少后仍有多个引用
+    S --> L: 写入分离或撤销映射后只剩一个引用
+    L --> W: 写缺页时原地恢复写权限
+    W --> L: fork 降权后失败，子映射已回滚
+    R --> R: fork 产生独立的只读页
+    W --> F: 撤销最后一个映射
+    L --> F: 撤销最后一个映射
+    R --> F: 撤销最后一个映射
+```
+
+`S` 和 `L` 中的正常读取保持映射状态。共享页写缺页时若分配失败，处理函数返回 `-E_NO_MEM`，此时原 PTE 与引用计数保持原值。无法完成 COW、尝试写真正只读的页或访问未映射页等用户态异常进入 `do_exit(-E_KILLED)`，退出时统一撤销该进程的映射。
+
+退出时，`exit_mmap()` 先解除用户映射，再回收空的下级页表。每次解除映射先清除 PTE 并刷新 TLB，再将数据页引用计数减一，减至零才释放物理页。fork 中途失败时，`copy_mm()` 采用相同的清理路径撤销子地址空间。已经降权的父页可能仍处于 `L`，下次写入走原地恢复路径。
+
+#### 4.5.4 Dirty COW 对照与权限验证
+
+Linux 的 Dirty COW（CVE-2016-5195）源于获取用户页的路径与私有只读映射的 COW 处理之间的竞态，导致本应受保护的映射可能被写入。上游修复将“已完成 COW”单独记录为内部状态，并在再次检查当前 PTE 时用其脏位验证该状态仍然有效。[Red Hat 安全公告](https://access.redhat.com/security/cve/cve-2016-5195) · [Linux 上游修复提交](https://github.com/torvalds/linux/commit/19be0eaffa3ac7d8eb6784ad9bdbc7d67ed8e619)
+
+Lab5 的用户映射来自 ELF 装载和用户栈，文件后备的私有映射与 Linux 的跨地址空间取页路径超出当前实现范围。因此本实验验证对应的权限约束。合法写入必须同时满足 VMA 写权限与当前页表条件。用户写入真正只读的代码段会被终止，`waitpid()` 也会拒绝向同一只读地址写回，而另一个地址空间仍共享的可写数据页可以经由 COW 正常写回。验证基于单 hart 的 QEMU 配置，测试方法与结果见第 5.8 节。
+
 ### 4.6 Challenge 2　用户程序的预加载与装载方式
 
 ### 4.7 分支任务　双 GDB 调试 `ecall` 与 `sret`
@@ -248,7 +307,27 @@ tf->gpr.a0 = (uintptr_t)syscalls[num](args);
 
 ### 5.6 官方评分与完整回归
 
+在课程容器中执行 `make grade GDB=gdb-multiarch`，得到 `Total Score: 130/130`。原分支的一次基线运行中，`forktest` 已输出功能和内存回收通过标志，但多个子进程的字符输出交错，导致评分脚本未匹配到一行预期输出。
+
 ### 5.7 日志与截图
+
+### 5.8 COW 专项测试
+
+在课程容器的 `code/` 目录运行下列命令。构建时的 `TEST_COW` 让 `init_main()` 先执行内核检查，再启动 `cowtest` 用户程序。[Makefile](../code/Makefile)
+
+```sh
+make run-nox-cowtest
+```
+
+| 层次 | 测试与断言 |
+|------|------------|
+| 内核，初始共享与首次写入 | 建立三份地址空间，断言两个可写 VMA 页在三者中分别指向同一原页、`PTE_W = 0` 且引用计数为 3。对其中一页触发写缺页，验证只分配一页、整页内容一致，并核对原页引用数下降。 |
+| 内核，跨页写回 | 在启用测试页表时写入跨两页的 4 字节。检查两页均建立私有副本，原页和此次写入范围之外的数据完整。 |
+| 内核，独占恢复与失败路径 | 验证剩余映射恢复写权限时复用原物理页且空闲页数保持原值。耗尽空闲页验证写缺页失败后 PTE 与引用计数保持原值，再仅留一页验证 `copy_range()` 中下级页表分配失败时归还临时分配。销毁地址空间后检查内存回到基线。 |
+| 用户态，父子写隔离 | 子进程首次写入后检查同页的其余字节，父进程等待子进程退出后复核原页全量内容。另一个子进程仍存活时，父进程分别直接写入数据页，并用 `waitpid()` 写回独立页上的退出码。 |
+| 用户态，真正只读保护 | 子进程向只读代码段发起写入，退出状态为 `-E_KILLED`。父进程尝试向只读代码段写回退出码时得到 `-E_INVAL`，随后使用合法地址回收同一个子进程。 |
+
+专项测试在 QEMU 中连续三次输出 `[Test COW page state] PASS`、`cowtest pass.` 和 `init check memory pass.`。在独立临时副本中将 fork 改为立即复制时，内核页表权限断言按预期失败，说明测试能区分写时复制和立即复制。[内核测试](../code/tools/test_cow.c) · [用户态测试](../code/user/cowtest.c)
 
 ---
 

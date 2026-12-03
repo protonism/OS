@@ -300,16 +300,12 @@ do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
         return -E_INVAL;
     }
 
-    // 只查询页表，不为缺页地址分配页表；必须是用户可访问的有效页，
-    // 否则不属于 COW，也不能在这里修复
+    // 只查询已有页表项。COW 页必须是用户可读的有效叶子页，且当前没有写权限。
     pte_t *ptep = get_pte(mm->pgdir, addr, 0);
-    if (ptep == NULL || (*ptep & (PTE_V | PTE_U)) != (PTE_V | PTE_U)) {
+    const pte_t present_user_readable = PTE_V | PTE_U | PTE_R;
+    if (ptep == NULL ||
+        (*ptep & (present_user_readable | PTE_W)) != present_user_readable) {
         return -E_INVAL;
-    }
-
-    // 已经是可写页，说明不是 COW 缺页
-    if (*ptep & PTE_W) {
-        return 0;
     }
 
     return do_cowfault(mm, vma, addr, ptep);

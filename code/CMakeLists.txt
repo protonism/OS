@@ -94,10 +94,12 @@ add_custom_target(lab5 ALL
         libs/string.h
         libs/unistd.h
         tools/sign.c
+        tools/test_cow.c
         tools/user.ld
         tools/vector.c
         user/badarg.c
         user/badsegment.c
+        user/cowtest.c
         user/divzero.c
         user/exit.c
         user/faultread.c

@@ -161,6 +161,7 @@ KSRCDIR		+= kern/init \
 KCFLAGS		+= $(addprefix -I,$(KINCLUDE))
 
 $(call add_files_cc,$(call listf_cc,$(KSRCDIR)),kernel,$(KCFLAGS))
+$(call add_files_cc,tools/test_cow.c,kernel,$(KCFLAGS))
 
 KOBJS	= $(call read_packet,kernel libs)
 
@@ -240,7 +241,7 @@ run-nox-%: build-%
 	$(V)$(QEMU) $(QEMUOPTS)
 
 build-%: touch
-	$(V)$(MAKE) $(MAKEOPTS) "DEFS+=-DTEST=$* -DTESTSTART=$(RUN_PREFIX)$*_out_start -DTESTSIZE=$(RUN_PREFIX)$*_out_size"
+	$(V)$(MAKE) $(MAKEOPTS) "DEFS+=-DTEST=$* -DTESTSTART=$(RUN_PREFIX)$*_out_start -DTESTSIZE=$(RUN_PREFIX)$*_out_size $(if $(filter cowtest,$*),-DTEST_COW)"
 
 .PHONY: grade touch
 
