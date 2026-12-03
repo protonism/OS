@@ -315,3 +315,19 @@ unsigned int ksize(const void *block)
 
 	return ((slob_t *)block - 1)->units * SLOB_UNIT;
 }
+
+// lab5新增 用来统计SLOB分配器以及物理页分配器中的空闲空间 -- thc 2413073
+size_t kmalloc_free_bytes(void) {
+    unsigned long flags;
+    size_t bytes = 0;
+
+    spin_lock_irqsave(&slob_lock, flags);
+
+    for (slob_t *p = arena.next; p != &arena; p = p->next) {
+        bytes += (size_t)p->units * SLOB_UNIT;
+    }
+
+    spin_unlock_irqrestore(&slob_lock, flags);
+
+    return bytes;
+}
