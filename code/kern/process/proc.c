@@ -699,6 +699,9 @@ static int user_main(void *arg){
 
 // init_main creates the first user process and reaps all its descendants.
 static int init_main(void *arg){
+    // Count free space in both allocators before starting the user process.
+    size_t free_before = nr_free_pages() * PGSIZE + kmalloc_free_bytes();
+
     if (kernel_thread(user_main, NULL, 0) <= 0) {
         panic("create user_main failed.\n");
     }
@@ -713,7 +716,6 @@ static int init_main(void *arg){
     assert(list_next(&proc_list) == &initproc->list_link);
     assert(list_prev(&proc_list) == &initproc->list_link);
 
-    size_t free_before = nr_free_pages() * PGSIZE + kmalloc_free_bytes();
     assert(nr_free_pages() * PGSIZE + kmalloc_free_bytes() == free_before);
 
     cprintf("init check memory pass.\n");
