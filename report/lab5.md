@@ -13,8 +13,8 @@
 | 成员 | 负责的模块 |
 |------|------------|
 | 2413576-林泽森 | 模块一用户态系统调用，模块二的 `do_wait()`，模块四的 `do_exit()`、`do_yield()`、`do_kill()`，以及相关的异常处理、调度和用户态参数传递 |
-| 2413073-唐涵城 | |
-| 2413523-尤祺乐 | |
+| 2413073-唐涵城 | 模块二的创建与 ELF 装载链（`init_main`、`user_main`、`kernel_execve`、`do_execve`、`load_icode`）；Challenge 2；双 GDB 调试 `ecall`/`sret` 与 QEMU TCG/TLB |
+| 2413523-尤祺乐 | 模块三：`copy_mm()`、`dup_mmap()`、`copy_range()`；Challenge 1 COW：`do_pgfault()`、`do_cowfault()`、`copy_to_user()` 与缺页接入；COW 测试和设计报告 |
 
 ---
 
@@ -147,9 +147,166 @@ tf->gpr.a0 = (uintptr_t)syscalls[num](args);
 
 #### 4.1.5 `SYS_exec` 接通
 
+**负责人**
+
+2413073-唐涵城
+
+`sys_exec()` 是用户态 `exec` 请求进入内核后的薄分发层。它按当前 ABI 从 `a1` 到 `a4` 取出程序名、名字长度、ELF 二进制地址和二进制长度，再交给 `do_execve()`：
+
+```c
+static int
+sys_exec(uint64_t arg[])
+{
+    return do_execve((const char *)(uintptr_t)arg[0], (size_t)arg[1],
+                     (unsigned char *)(uintptr_t)arg[2], (size_t)arg[3]);
+}
+```
+
+这里不在分发层直接访问用户指针，而是把范围校验留给 `do_execve()` 的 `exec_source_check()`。后者先检查旧 `mm` 的 VMA 范围和实际用户页，再读取程序名和 ELF；这样既避免内核在非法指针上取数，也保证 `do_execve` 可以安全地在 `load_icode()` 失败时保留旧地址空间。当前用户库没有提供单独的 `exec` 包装，`kernel_execve()` 走的是同一套 `do_execve()` 实现。
+
+源码位置见 [syscall.c](../code/kern/syscall/syscall.c) 和 [proc.c](../code/kern/process/proc.c)。
+
 ### 4.2 功能模块二　创建加载第一个用户进程
 
 #### 4.2.1 创建、ELF 装载与首次进入用户态
+
+**负责人**
+
+2413073-唐涵城
+
+**Spec**
+
+- `init_main()` 作为第一个内核线程，创建 `user_main`，等待并回收其子进程，最后检查进程表和内存基线。
+- `user_main()` 选择本次构建要运行的用户程序，通过 `kernel_execve()` 进入用户态。
+- `kernel_execve()` 在当前内核线程上下文中调用 `do_execve()`，成功后通过 `forkrets()` 和 `sret` 返回用户入口。
+- `do_execve()` 先校验旧地址空间中的程序名和 ELF 二进制，再构造新 `mm`，切换页表并重置 `trapframe`。
+- `load_icode()` 解析 ELF 的 `PT_LOAD` 段，建立 VMA 和用户页表，清零 BSS，复制文件内容，创建用户栈并返回入口地址。
+
+**Prompt**
+
+> 沿用现有 `kernel_thread`、`copy_thread`、`mm_create`、`setup_pgdir`、`mm_map`、`pgdir_alloc_page`、`exit_mmap` 等接口，实现 `init_main`、`user_main`、`kernel_execve`、`do_execve` 和 `load_icode`。重点说明 ELF 头校验、`p_filesz` 与 `p_memsz` 的区别、BSS 清零、用户栈和 `trapframe` 的设置，以及 `kernel_execve` 为什么不能只调用 `do_execve` 后直接返回。
+
+**实现与说明**
+
+1. **`init_main()`：启动路径的收尾点。**
+   `init_main` 运行在 `initproc` 内核线程中。它调用：
+
+   ```c
+   if (kernel_thread(user_main, NULL, 0) <= 0) {
+       panic("create user_main failed.\n");
+   }
+   ```
+
+   创建 `user_main` 内核线程。之后循环调用 `do_wait(0, NULL)`，等待并回收所有直接子进程；当返回 `-E_BAD_PROC` 时，确认进程表只剩 `idle` 和 `init`，再检查 `nr_free_pages()` 与 `kmalloc_free_bytes()` 的总量回到启动前基线。这样可以覆盖用户进程退出、`mm` 释放、页表和内核对象回收的完整路径。`init_main` 最后进入永久睡眠循环，作为系统启动后的收尾控制点。
+
+2. **`user_main()`：选择用户程序。**
+   `user_main` 根据 Makefile 传入的宏选择二进制：
+
+   ```c
+   #if defined(TEST) && defined(TESTSTART) && defined(TESTSIZE)
+       int ret = KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE);
+   #else
+       int ret = KERNEL_EXECVE(hello);
+   #endif
+       panic("user_main: kernel_execve failed: %d.\n", ret);
+   ```
+
+   `KERNEL_EXECVE` 通过 `_binary_obj___user_<name>_out_start` 和 `_size` 符号访问嵌入内核镜像的 ELF；`KERNEL_EXECVE2` 使用 Makefile 传入的 `TESTSTART`、`TESTSIZE`。`user_main` 本身只是临时内核线程，真正进入用户态发生在 `kernel_execve` 内部。
+
+3. **`kernel_execve()`：从内核线程跨到用户入口。**
+   `kernel_execve` 先关中断，调用 `do_execve`。成功后执行：
+
+   ```c
+   forkrets(current->tf);
+   panic("kernel_execve: returned from user entry.\n");
+   ```
+
+   `do_execve` 只完成地址空间和 `trapframe` 的替换，并不会自己恢复用户现场。`forkrets` 把 `sp` 指向新 `trapframe`，跳到 `__trapret`，再由 `sret` 进入用户态。如果这里直接 `return`，`user_main` 仍会按内核线程继续执行，用户程序不会真正运行。
+
+4. **`do_execve()`：先装载，后替换。**
+   `do_execve` 先用 `exec_source_check()` 校验旧 `mm` 中的程序名和二进制范围，再把 ELF 装入新的 `mm`：
+
+   ```c
+   int ret = load_icode(binary, size, &mm, &entry);
+   if (ret != 0) {
+       return ret;
+   }
+
+   mm_count_inc(mm);
+   current->mm = mm;
+   current->pgdir = PADDR(mm->pgdir);
+   lsatp(current->pgdir);
+   flush_tlb();
+   ```
+
+   旧 `mm` 的引用计数减到 0 后，才执行 `exit_mmap()`、`put_pgdir()`、`mm_destroy()`。这样在新地址空间没有准备好时，不会提前破坏旧地址空间；`load_icode` 失败时旧进程仍保持原状。
+
+   随后清空并重建当前 `trapframe`：
+
+   ```c
+   memset(tf, 0, sizeof(*tf));
+   tf->gpr.sp = USTACKTOP;
+   tf->epc = entry;
+   tf->status = (read_csr(sstatus) | SSTATUS_SPIE | SSTATUS_SUM)
+                & ~(SSTATUS_SPP | SSTATUS_SIE);
+   ```
+
+   `SPP=0` 决定 `sret` 返回 U 态，`SPIE=1` 让返回用户态后重新开中断，`epc` 指向 ELF 入口，`sp` 指向用户栈顶。最后写 `fence.i`，保证新装入的指令可见。
+
+5. **`load_icode()`：ELF 校验与地址空间构造。**
+   函数先校验 ELF 魔数、ELF64、小端、版本、可执行类型、RISC-V 机器号、程序头大小、数量和偏移范围；然后创建新 `mm` 和根页表。
+
+   对每个 `PT_LOAD`：
+
+   - 检查 `p_filesz <= p_memsz`，文件区间不越界；
+   - 检查 `p_va` 位于 `USERBASE` 和用户栈底之间；
+   - 检查新 VMA 与已有 VMA 不重叠；
+   - 根据 `ELF_PF_R/W/X` 生成 `VM_READ/VM_WRITE/VM_EXEC` 和对应 PTE 权限；
+   - 对 `[ROUNDDOWN(p_va), ROUNDUP(p_va+p_memsz))` 内每一页调用 `pgdir_alloc_page()`；
+   - 先 `memset` 清零整页，再从文件复制 `p_filesz` 覆盖的部分。
+
+   因此：
+
+   ```text
+   p_filesz 范围：ELF 中实际存在的初始化数据
+   p_memsz 超出 p_filesz 的部分：BSS，保持清零
+   ```
+
+   最后一页的零填充也必须保留，否则 BSS 会带入无关数据。找到包含 `e_entry` 的可执行段后，再建立用户栈 VMA：
+
+   ```c
+   mm_map(mm, USTACKTOP - USTACKSIZE, USTACKSIZE,
+          VM_READ | VM_WRITE | VM_STACK, NULL);
+   ```
+
+   栈区间保留一整页 guard，只映射 `stack_bottom + PGSIZE` 到 `USTACKTOP` 的可用页。任何一步失败都按 `exit_mmap`、`put_pgdir`、`mm_destroy` 的顺序回滚。
+
+6. **首次进入 U 态的实际顺序。**
+
+   ```text
+   initproc
+     -> kernel_thread(user_main)
+     -> user_main
+     -> kernel_execve
+     -> do_execve
+     -> load_icode
+     -> current->mm/pgdir 切换
+     -> trapframe.epc = ELF entry，sp = USTACKTOP
+     -> forkrets -> __trapret -> sret
+     -> U 态 _start -> main
+   ```
+
+7. **创建链中的 `thc` 既有实现。**
+   模块二的启动链还复用了若干带有 `// ... thc` 标记的既有函数，它们不是本次重新改写的 ELF 装载函数，但决定了 `user_main` 能否被创建和调度：
+
+   - `alloc_proc()`：清零 PCB，并初始化 `state/pid/kstack/parent/mm/tf/pgdir/flags/name`、进程链表和 PID 哈希节点；Lab5 新增的 `exit_code/wait_state/cptr/yptr/optr` 由 `memset` 一并清零。
+   - `copy_thread()`：在子进程内核栈顶放置 `trapframe`，复制父进程现场，把子进程 `a0` 置 0，设置 `context.ra = forkret`、`context.sp = trapframe`，使第一次调度能通过 `forkret -> __trapret -> sret` 恢复。
+   - `kernel_thread()`：构造 `tf.gpr.s0 = fn`、`tf.gpr.s1 = arg`，把入口设为 `kernel_thread_entry`，并以 `CLONE_VM` 调用 `do_fork()`；因此 `init_main` 创建的 `user_main` 起初仍是共享内核地址空间的内核线程。
+   - `proc_init()`：把当前执行流包装成 `idleproc`，再由 `kernel_thread(init_main, NULL, 0)` 创建 `initproc`，但不在此时立即运行它。
+   - `do_fork()`：按“PCB、内核栈、`copy_mm`、`copy_thread`、PID/进程树/哈希、唤醒”的顺序组织创建流程；其中 `copy_mm()` 属于模块三，`do_fork()` 的失败回滚和进程树登记由本部分沿用既有实现。
+   - `kmalloc_free_bytes()`：`init_main()` 的内存基线同时统计物理页分配器和 SLOB 分配器，使用该接口避免把内核对象缓存误判为用户进程泄漏。
+
+源码位置见 [proc.c](../code/kern/process/proc.c)、[user.ld](../code/tools/user.ld) 和 [Makefile](../code/Makefile)。
 
 #### 4.2.2 `do_wait()` 与僵尸回收
 
@@ -177,6 +334,169 @@ tf->gpr.a0 = (uintptr_t)syscalls[num](args);
 源码位置见 [proc.c](../code/kern/process/proc.c) 和 [vmm.c](../code/kern/mm/vmm.c)。
 
 ### 4.3 功能模块三　复制用户进程
+
+**负责人：** 2413523-尤祺乐
+
+**Spec：** 需要实现或完善以下函数：
+
+```c
+static int copy_mm(uint32_t clone_flags, struct proc_struct *proc) (kern/process/proc.c)
+int dup_mmap(struct mm_struct *to, struct mm_struct *from) (kern/mm/vmm.c)
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share) (kern/mm/pmm.c)
+```
+
+其中，`copy_mm()` 函数需要决定子进程复制地址空间还是与父进程共享地址空间，在需要复制地址空间时调用 `dup_mmap()` 函数复制虚拟内存；`dup_mmap()` 函数需要以 vma 为粒度复制合法的虚拟内存区域，并调用 `copy_range()` 函数按页复制；`copy_range()` 函数则负责按页粒度复制页面内容并建立新的页表映射。本阶段暂未实现COW。
+
+**Prompt：**
+
+| 函数 | prompt |
+| --- | --- |
+| `copy_range()` | 请你实现函数int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share) (kern/mm/pmm.c)，该函数负责按页粒度复制页面内容并建立新的页表映射。由于暂不实现COW，暂时不用考虑share这一参数，其中from代表被复制的父进程的根页表，to代表子进程的根页表，start和end代表需要复制的虚拟地址区间。你需要注意以下事项：在复制页面时要确保源页内容完整、目标页映射有效、权限位与原页面语义一致，同时注意页表更新和引用计数的正确性，避免子进程和父进程在后续运行中互相破坏地址空间。 |
+| `dup_mmap()` | 请你实现函数int dup_mmap(struct mm_struct *to, struct mm_struct *from) (kern/mm/vmm.c)，该函数负责按 vma 粒度复制父进程的合法虚拟内存区域。其中from代表被复制的父进程的地址空间，to代表子进程的地址空间。当前暂不实现COW，原则上，你应该遍历父进程的vma，将每个vma复制一份挂载到子进程，并调用copy_range复制对应的页表项。你需要注意以下事项：复制 vma 时要保持区间顺序和权限一致，避免新进程得到非法或重叠的地址空间 |
+| `copy_mm()` | 请你更新函数static int copy_mm(uint32_t clone_flags, struct proc_struct *proc) (kern/process/proc.c)的实现，该函数决定新进程是与父进程共享地址空间还是复制地址空间。其中from代表被复制的父进程的地址空间，to代表子进程的地址空间，clone_flags包含是否需要共享地址空间的相应信息。当前暂不实现COW。你需要注意以下事项：处理 mm_struct 时要兼顾引用计数和复制路径，普通 fork 与共享地址空间的线程创建不能混为一谈。凡是涉及进程树、哈希表、状态位和内存映射的修改，都应该在合适的临界区内完成。我们约定所有的锁由调用者持有，由于在实现中，不同情况下对于是否需要复制地址空间有不同的要求，我希望你在这一级持有内存映射相应的锁，并针对需要调用dup_mmap()进行复制的情况加锁 |
+
+**实现：**
+
+**`copy_mm()`：**
+
+```c
+//lab5 function3 2413523 update copy_mm
+// 为新进程建立地址空间
+// CLONE_VM 表示线程共享父进程的 mm；否则普通 fork 需要复制一份独立的 mm。
+static int copy_mm(uint32_t clone_flags, struct proc_struct *proc) {
+    struct mm_struct *mm, *oldmm = current->mm;
+
+    // 1. 共享地址空间（线程）：直接复用父进程的 mm，只增加引用计数。
+    //    kernel_thread 从内核线程发起时 oldmm 为 NULL，继续使用内核页表。
+    if (clone_flags & CLONE_VM) {
+        mm = oldmm;
+        if (mm != NULL) {
+            mm_count_inc(mm);
+        }
+        proc->mm = mm;
+        proc->pgdir = (mm == NULL) ? boot_pgdir_pa : PADDR(mm->pgdir);
+        return 0;
+    }
+
+    // 2. 内核线程没有用户地址空间需要复制
+    if (oldmm == NULL) {
+        proc->mm = NULL;
+        proc->pgdir = boot_pgdir_pa;
+        return 0;
+    }
+
+    // 3. 普通 fork：新建 mm 和独立的根页表，再复制 vma 与页面
+    if ((mm = mm_create()) == NULL) {
+        return -E_NO_MEM;
+    }
+    if (setup_pgdir(mm) != 0) {
+        mm_destroy(mm);
+        return -E_NO_MEM;
+    }
+
+    // 复制期间持有父进程的 mm 锁，避免父进程同时修改 vma 或页表；
+    // 共享分支不复制映射，无需加锁。
+    lock_mm(oldmm);
+    int ret = dup_mmap(mm, oldmm);
+    unlock_mm(oldmm);
+
+    if (ret != 0) {
+        // dup_mmap 可能已复制了部分映射，按 exec 失败路径完整撤销
+        exit_mmap(mm);
+        put_pgdir(mm);
+        mm_destroy(mm);
+        return ret;
+    }
+
+    // 新 mm 的引用计数由 0 变为 1，归子进程所有
+    mm_count_inc(mm);
+    proc->mm = mm;
+    // satp 需要根页表的物理地址
+    proc->pgdir = PADDR(mm->pgdir);
+    return 0;
+}
+```
+
+**`dup_mmap()`：**
+
+```c
+//lab5 function3 2413523
+// 按 vma 粒度复制父进程的地址空间
+// 遍历父进程按地址有序的 vma 链表，为每个 vma 复制一份挂到子进程的 mm，
+// 再调用 copy_range 复制该区间内的页面映射。暂未实现 COW，share 传 0。
+int dup_mmap(struct mm_struct *to, struct mm_struct *from)
+{
+    assert(to != NULL && from != NULL);
+
+    list_entry_t *list = &(from->mmap_list);
+
+    for (list_entry_t *le = list_next(list); le != list; le = list_next(le)) {
+        struct vma_struct *vma = le2vma(le, list_link);
+
+        // 区间与权限原样复制；insert_vma_struct 会按 vm_start 排序插入，
+        // 并检查与相邻 vma 是否重叠，保证子进程的地址空间合法且有序
+        struct vma_struct *new_vma =
+            vma_create(vma->vm_start, vma->vm_end, vma->vm_flags);
+        if (new_vma == NULL) {
+            return -E_NO_MEM;
+        }
+        insert_vma_struct(to, new_vma);
+
+        // 先挂 vma 再复制页面：copy_range 失败时，调用方对子进程执行
+        // exit_mmap() 仍能通过 vma 找到并释放已复制的部分页面
+        int ret = copy_range(to->pgdir, from->pgdir,
+                             vma->vm_start, vma->vm_end, 0);
+        if (ret != 0) {
+            return ret;
+        }
+    }
+
+    return 0;
+}
+```
+
+**`copy_range()`：**
+
+```c
+//lab5 function3 2413523
+// 按页复制父进程 [start, end) 的地址空间到子进程
+// 暂未实现 COW，share 参数保留但忽略：无论 share 为何值都复制物理页。
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
+{
+    // 区间必须按页对齐，且位于用户地址空间内
+    assert(start % PGSIZE == 0 && end % PGSIZE == 0);
+    assert(USER_ACCESS(start, end));
+
+    (void)share;  // COW 尚未实现，共享分支暂不使用
+
+    do {
+        // 只查找父进程已有的页表项，不为其分配页表
+        pte_t *ptep = get_pte(from, start, 0);
+        if (ptep != NULL && (*ptep & PTE_V)) {
+            struct Page *page = pte2page(*ptep);
+            // 只继承原页的权限位；PTE_V 由 page_insert 负责补上
+            uint32_t perm = *ptep & (PTE_R | PTE_W | PTE_X | PTE_U |
+                                     PTE_G | PTE_A | PTE_D);
+
+            struct Page *newpage = alloc_page();
+            if (newpage == NULL) {
+                return -E_NO_MEM;
+            }
+
+            // 先完整复制整页内容，再在子进程页表中建立新映射
+            memcpy(page2kva(newpage), page2kva(page), PGSIZE);
+            if (page_insert(to, newpage, start, perm) != 0) {
+                // 映射失败时新页引用计数仍为 0，可直接归还
+                free_page(newpage);
+                return -E_NO_MEM;
+            }
+        }
+        start += PGSIZE;
+    } while (start != 0 && start < end);
+
+    return 0;
+}
+```
 
 ### 4.4 功能模块四　退出、让出与终止进程
 
@@ -276,9 +596,293 @@ Linux 的 Dirty COW（CVE-2016-5195）源于获取用户页的路径与私有只
 
 Lab5 的用户映射来自 ELF 装载和用户栈，文件后备的私有映射与 Linux 的跨地址空间取页路径超出当前实现范围。因此本实验验证对应的权限约束。合法写入必须同时满足 VMA 写权限与当前页表条件。用户写入真正只读的代码段会被终止，`waitpid()` 也会拒绝向同一只读地址写回，而另一个地址空间仍共享的可写数据页可以经由 COW 正常写回。验证基于单 hart 的 QEMU 配置，测试方法与结果见第 5.8 节。
 
+#### 4.5.5 Prompt
+
+使用的提示词如下：
+
+```text
+我们需要在当前的ucore基础上实现COW机制。大体上应该遵循linux内核的COW机制，但考虑到目前的ucore并不是一个足够完整的内核，我们作如下简化设计：在fork时只需要判定VMA的标记匹配VM_WRITE，且父进程PTE有效且可写，就认为可以使用COW机制，此时将父进程与子进程的PTE都设置为只读，并正确进行页表映射、页表更新与计数更新。当用户进程的内存空间被修改时，触发缺页异常，添加一个处理缺页异常的函数int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)，在kern/mm/vmm.h声明并在kern/mm/vmm.c实现，在exception_handler()中在异常为缺页异常时调用该函数。该函数暂且不实现其余类型的缺页异常处理，只判断当前异常是否符合COW的条件，如果是，则交由一个在kern/mm/vmm.c实现的辅助函数static int do_cowfault(struct mm_struct *mm, struct vma_struct *vma, uintptr_t addr, pte_t *ptep)，该函数应该根据引用计数判断是否需要分配新的页并正确更新映射和计数。需要注意，由于内核进程修改用户进程内存空间时不会自动触发异常，需要手动检查并调用相应的处理函数。
+
+请你基于以上说明，修改dup_mmap()与copy_range()的实现，并按照说明完成相应函数的修改与实现。你应该自行探索说明中没有提及的边界条件并妥善处理
+```
+
 ### 4.6 Challenge 2　用户程序的预加载与装载方式
 
+**负责人**
+
+2413073-唐涵城
+
+**分析**
+
+本实验的用户程序不是由文件系统在运行时打开的，而是在**构建阶段**编译、链接，并作为二进制数据嵌入内核镜像。`user/` 下的程序先与 `user/libs/` 链接：
+
+```text
+tools/user.ld
+  . = 0x800020
+  .text / .rodata / .data / .bss
+```
+
+链接结果是 RV64 ELF，通常位于 `obj/__user_<name>.out`。Makefile 在链接内核时使用：
+
+```make
+$(LD) ... -o $@ $(KOBJS) --format=binary $(USER_BINS) --format=default
+```
+
+把这些 ELF 作为二进制输入链接进 `bin/kernel`。链接器为每个文件生成：
+
+```text
+_binary_obj___user_<name>_out_start
+_binary_obj___user_<name>_out_size
+```
+
+`KERNEL_EXECVE(name)` 宏正是通过这两个符号取得 ELF 的起始地址和长度。测试构建还会通过 `-DTEST=<name> -DTESTSTART=... -DTESTSIZE=...` 选择 `KERNEL_EXECVE2`，因此同一个内核可以按 `make build-<prog>` 运行不同测试。
+
+#### 4.6.1 构建、启动和运行三个阶段
+
+| 阶段 | 发生的事 |
+|------|----------|
+| 构建 | 用户 C 程序链接成固定地址的 ELF；ELF 整体作为二进制数据嵌入内核镜像；用户程序没有独立的磁盘文件路径 |
+| 启动 | OpenSBI 加载内核；内核启动时，嵌入的 ELF 字节随内核镜像一起位于内核内存中；此时还没有为用户程序建立用户页表或用户物理页 |
+| 运行 | `init_main` 创建 `user_main`；`user_main` 选择 ELF；`kernel_execve -> do_execve -> load_icode` 创建新 `mm`，分配用户页，复制 ELF 的 `PT_LOAD` 内容，清零 BSS，建立用户栈，最后通过 `sret` 进入 U 态 |
+
+“用户程序预先加载到内存”需要区分两层：
+
+1. **ELF 字节**在构建时嵌入内核镜像，随内核一起被加载到物理内存；
+2. **用户地址空间和用户物理页**不是在构建或内核启动时建立的，而是在 `load_icode()` 执行时才分配和映射。
+
+因此，更准确的说法是：
+
+> 用户 ELF 的**镜像数据是预加载的**，但用户进程的页表和用户页是 **exec 时构造的**。
+
+#### 4.6.2 与普通操作系统装载方式的区别
+
+| 项目 | 当前 ucore Lab5 | 普通操作系统 |
+|---|---|---|
+| ELF 来源 | 嵌入内核镜像，通过符号访问 | 文件系统路径，`execve` 打开文件读取 |
+| 选择程序 | 编译时选择 `hello` 或某个测试 | 运行时由用户指定路径 |
+| 页表建立 | `load_icode()` 一次性建立 VMA、页表、用户栈 | `execve` 建立新 mm，通常按需分页 |
+| ELF 读取 | 从内核镜像中的连续字节复制 | 从文件/page cache 读取，可能按页发生缺页 |
+| BSS | 手动清零 `p_memsz - p_filesz` 部分 | 内核 ELF 装载器清零 BSS/匿名页 |
+| 用户栈 | 显式映射 `USTACKTOP` 以下的可用页 | 通常按需扩展，带 guard page |
+| 动态链接 | 没有动态链接器 | 通常由 `ld.so` 完成重定位 |
+| 地址布局 | `user.ld` 固定 `0x800020` | 由 ELF、ASLR 和加载器决定 |
+
+Lab5 的简化点在于：
+
+- 没有文件系统和按需分页，`load_icode` 直接为 `p_memsz` 覆盖的所有页分配物理页；
+- ELF 的 `PT_LOAD` 文件内容直接从内核镜像复制；
+- 用户栈在 exec 时一次映射完成，不依赖后续缺页；
+- 用户程序入口和栈顶由 `do_execve()` 写入 `trapframe`，随后 `sret` 进入 U 态。
+
+#### 4.6.3 为什么 BSS 必须清零
+
+ELF 的 `p_filesz` 只表示文件中实际保存的初始化数据，`p_memsz` 可能更大。二者的差值就是未初始化数据/BSS：
+
+```text
+p_filesz 覆盖：从 ELF 文件复制
+p_memsz - p_filesz：必须为零
+```
+
+`load_icode()` 对每个页先 `memset(kva, 0, PGSIZE)`，再复制文件覆盖的部分。这样既处理了整页 BSS，也处理了最后一页中“文件数据 + 部分 BSS”的混合情况。`testbss` 会检查 `bigarray` 全为 0，正是验证这条路径。
+
+
 ### 4.7 分支任务　双 GDB 调试 `ecall` 与 `sret`
+
+**负责人**
+
+2413073-唐涵城
+
+本分支任务使用两个 GDB：一个 RISC-V GDB 调试 QEMU 中运行的 ucore 内核，一个 x86 GDB 附加到调试版 QEMU 进程，观察 QEMU 的地址翻译和 TCG/TLB 路径。
+
+#### 4.7.1 调试环境
+
+普通 QEMU 4.1.1 不替换，另外编译一份带调试符号的 QEMU：
+
+```bash
+mkdir -p /work/qemu-debug-src
+tar -xJf /work/docker/ctx/qemu-4.1.1.tar.xz -C /work/qemu-debug-src
+cd /work/qemu-debug-src/qemu-4.1.1
+make distclean
+./configure --target-list=riscv32-softmmu,riscv64-softmmu --enable-debug
+make -j"$(nproc)"
+```
+
+调试版 QEMU 留在源码树中，不执行 `make install`。容器内路径为：
+
+```text
+/work/qemu-debug-src/qemu-4.1.1/riscv64-softmmu/qemu-system-riscv64
+```
+
+#### 4.7.2 三个终端
+
+#### 终端 1：调试版 QEMU
+
+在 `code/` 目录编译内核，并用调试版 QEMU 启动：
+
+```bash
+make
+make debug QEMU=/work/qemu-debug-src/qemu-4.1.1/riscv64-softmmu/qemu-system-riscv64
+```
+
+`make debug` 在正常 QEMU 参数后追加 `-s -S`，QEMU 在第一条指令前暂停，并开放 GDB stub。
+
+#### 终端 2：附加到 QEMU 的 x86 GDB
+
+```bash
+pgrep -f qemu-system-riscv64
+gdb
+```
+
+在 GDB 中附加到真正的 QEMU 进程：
+
+```gdb
+(gdb) attach <qemu-pid>
+(gdb) handle SIGPIPE nostop noprint
+(gdb) b get_physical_address
+(gdb) c
+```
+
+如果只关心内核 S 态的地址翻译，可加条件断点：
+
+```gdb
+(gdb) b get_physical_address if mmu_idx == 1
+```
+
+`get_physical_address()` 是 QEMU 4.1.1 中 RISC-V 地址翻译的入口之一。命中后先看调用栈：
+
+```gdb
+(gdb) bt
+(gdb) p/x addr
+(gdb) p/x access_type
+(gdb) p/x mmu_idx
+(gdb) p/x env->satp
+```
+
+判读要点：
+
+- `mmu_idx == 1` 通常表示 S 态地址翻译；
+- `access_type == 2` 表示取指，`0/1` 分别对应数据读/写；
+- 如果调用栈来自 `gdb_breakpoint_insert()`，这次命中可能只是 GDB 插入断点时查询物理地址，不是 guest 的真实 TLB 填充；
+- 如果调用栈经过 `riscv_cpu_tlb_fill()`/`tlb_fill()`，才是 guest 执行过程中的真实地址翻译。
+
+#### 终端 3：RISC-V GDB 调试内核
+
+```bash
+make gdb
+```
+
+进入 GDB 后：
+
+```gdb
+(gdb) set remotetimeout unlimited
+(gdb) b kernel_execve
+(gdb) b do_execve
+(gdb) b exception_handler
+(gdb) b __trapret
+(gdb) c
+```
+
+`set remotetimeout unlimited` 用于避免双 GDB 同时停住时出现远程包超时。
+
+#### 4.7.3 观察 `ecall`
+
+在用户库 `user/libs/syscall.c` 中，`syscall()` 通过内联汇编把调用号放入 `a0`，参数放入 `a1` 到 `a5`，然后执行 `ecall`：
+
+```c
+register uintptr_t a0 asm("a0") = num;
+register uintptr_t a1 asm("a1") = arg0;
+...
+asm volatile("ecall"
+             : "+r"(a0)
+             : "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5)
+             : "memory");
+```
+
+在内核 GDB 中命中 `exception_handler()` 时，检查：
+
+```gdb
+(gdb) p/x tf->cause
+(gdb) p/x tf->epc
+(gdb) p/x tf->gpr.a0
+(gdb) p/x tf->gpr.a1
+(gdb) p/x tf->status
+```
+
+预期：
+
+- `tf->cause == 8`，即 `CAUSE_USER_ECALL`；
+- `tf->epc` 指向用户态 `ecall` 指令；
+- `tf->gpr.a0` 是系统调用号，`a1` 起是参数；
+- `tf->status` 中 `SPP=0`，说明陷入来自 U 态；
+- `exception_handler()` 先执行 `tf->epc += 4`，再调用 `syscall()`，因此返回用户态后从 `ecall` 的下一条指令继续。
+
+同时可在终端 2 观察 QEMU 取指/访存路径。用户态 `ecall` 不是普通取指翻译，QEMU GDB 的条件断点更适合观察内核入口或用户页表项访问；判读时仍应以调用栈是否经过 `tlb_fill()` 为准。
+
+#### 4.7.4 观察 `sret`
+
+在内核 GDB 中命中 `__trapret` 或 `sret` 前：
+
+```gdb
+(gdb) p/x $sepc
+(gdb) p/x $sstatus
+(gdb) p/x $sscratch
+(gdb) si
+```
+
+返回用户态后检查：
+
+```gdb
+(gdb) p/x $sepc
+(gdb) p/x $sstatus
+```
+
+预期：
+
+- `sret` 前 `sstatus.SPP=0`，表示返回 U 态；
+- `sstatus.SPIE=1`，返回后重新允许中断；
+- `sepc` 指向用户程序下一条指令，而不是内核异常入口；
+- `sscratch` 保存下一次从 U 态陷入时使用的内核栈指针；
+- 用户 `a0` 中能看到系统调用返回值。
+
+#### 4.7.5 QEMU TCG 与 TLB 判读
+
+在 QEMU GDB 中，`get_physical_address()` 命中后可以读取：
+
+```gdb
+(gdb) p/x env->satp
+(gdb) p/x base
+(gdb) p/x idx
+(gdb) p/x pte_addr
+(gdb) x/gx pte_addr
+```
+
+`base` 是当前页表根物理页地址，`idx` 是页表索引，`pte_addr = base + idx * 8`。结合 `satp.PPN`、`PTE` 的 `R/W/X` 位，可以判断当前是 Sv39 的根级、中间级还是叶子项。
+
+若要观察 TCG 翻译块，可以在调试版 QEMU 中增加：
+
+```gdb
+(gdb) b tcg_gen_code
+(gdb) c
+(gdb) p/x tb->pc
+(gdb) p/x tb->size
+```
+
+`tcg_gen_code()` 是 QEMU 将 guest 指令翻译成 TCG 中间表示并生成宿主代码的路径之一。需要区分：
+
+- `get_physical_address()`：地址翻译/页表查询；
+- `tlb_fill()`：TLB 未命中后填充翻译缓存；
+- `tcg_gen_code()`：生成/翻译执行块，不是页表查询本身。
+
+本任务记录的截图和寄存器值应保留：
+
+- `ecall` 前后的 `sepc/scause/sstatus`；
+- `sret` 前后的 `sepc/sstatus/sscratch`；
+- QEMU 侧 `addr/access_type/mmu_idx/satp` 与调用栈；
+- 对应的 `trapentry.S`、`trap.c`、`user/libs/syscall.c` 源码位置。
+
+由于内核地址和用户入口会随构建变化，报告中保留断点命令、寄存器判读和调用栈比记录单次绝对地址更有意义。
+
+
 
 ---
 
@@ -303,13 +907,104 @@ Lab5 的用户映射来自 ELF 装载和用户栈，文件后备的私有映射�
 
 ### 5.4 首个用户进程与双向换栈运行验证
 
+**负责人**
+
+2413073-唐涵城
+
+在 `code/` 目录分别构建并运行 `hello` 与 `testbss`：
+
+```bash
+make build-hello
+make qemu
+make build-testbss
+make qemu
+```
+
+`hello` 的预期输出：
+
+```text
+kernel_execve: pid = 2, name = "hello".
+Hello world!!.
+I am process 2.
+hello pass.
+all user-mode processes have quit.
+init check memory pass.
+```
+
+它验证：
+
+- `init_main` 能创建 `user_main`；
+- `kernel_execve` 能把内核线程切换为用户进程；
+- ELF 入口、用户栈和 `sret` 路径正常；
+- 用户进程退出后能被 `init_main` 回收；
+- 物理页和 SLOB 分配器的内存基线回到启动前。
+
+`testbss` 的预期输出包含：
+
+```text
+Making sure bss works right...
+Yes, good.  Now doing a wild write off the end...
+testbss may pass.
+```
+
+`bigarray` 位于用户 BSS，初始值必须全部为 0；程序检查通过后故意越界写，触发用户异常并由异常退出路径结束。该测试同时验证 `load_icode()` 的整页清零、文件数据复制和 BSS 边界。
+
+双向换栈由 GDB 证据补充：
+
+- U 态 `ecall` 后，`sscratch` 交换得到内核栈，`trapframe` 保存用户 `sp`；
+- `__trapret` 根据 `sstatus.SPP=0` 恢复 U 态，并把 `sp + 36 * REGBYTES` 写回 `sscratch`；
+- `sret` 后 `sepc` 指向用户下一条指令，用户 `sp` 恢复为 `USTACKTOP` 附近的现场。
+
 ### 5.5 进程控制与页表输出运行验证
 
 ### 5.6 官方评分与完整回归
 
 在课程容器中执行 `make grade GDB=gdb-multiarch`，得到 `Total Score: 130/130`。原分支的一次基线运行中，`forktest` 已输出功能和内存回收通过标志，但多个子进程的字符输出交错，导致评分脚本未匹配到一行预期输出。
 
-### 5.7 日志与截图
+### 5.7 日志
+
+```text
+badsegment:              (2.0s)
+  -check result:                             OK
+  -check output:                             OK
+divzero:                 (2.0s)
+  -check result:                             OK
+  -check output:                             OK
+softint:                 (2.0s)
+  -check result:                             OK
+  -check output:                             OK
+faultread:               (2.1s)
+  -check result:                             OK
+  -check output:                             OK
+faultreadkernel:         (2.1s)
+  -check result:                             OK
+  -check output:                             OK
+hello:                   (2.1s)
+  -check result:                             OK
+  -check output:                             OK
+testbss:                 (2.1s)
+  -check result:                             OK
+  -check output:                             OK
+pgdir:                   (2.1s)
+  -check result:                             OK
+  -check output:                             OK
+yield:                   (2.1s)
+  -check result:                             OK
+  -check output:                             OK
+badarg:                  (2.0s)
+  -check result:                             OK
+  -check output:                             OK
+exit:                    (2.1s)
+  -check result:                             OK
+  -check output:                             OK
+spin:                    (2.0s)
+  -check result:                             OK
+  -check output:                             OK
+forktest:                (2.1s)
+  -check result:                             OK
+  -check output:                             OK
+Total Score: 130/130
+```
 
 ### 5.8 COW 专项测试
 
@@ -341,7 +1036,13 @@ make run-nox-cowtest
 
 **唐涵城**
 
+完成了模块二的创建与装载链：`alloc_proc()`、`copy_thread()`、`kernel_thread()`、`proc_init()`、`do_fork()` 的进程创建框架、`init_main()`、`user_main()`、`kernel_execve()`、`do_execve()` 和 `load_icode()`。重点处理了内核线程到用户进程的切换、ELF 头与 `PT_LOAD` 校验、`p_filesz`/`p_memsz` 与 BSS 清零、用户栈映射以及 `trapframe` 的 `sepc/sp/sstatus` 设置；同时完成 Challenge 2 的构建/启动/运行对比和双 GDB 分支任务，保留 `ecall`、`sret`、QEMU TCG/TLB 的寄存器与源码证据。内存基线检查使用 `nr_free_pages()` 与 `kmalloc_free_bytes()`，避免把 SLOB 缓存误判为泄漏。
+
 **尤祺乐**
+
+完成了模块三的普通 fork 地址空间复制和 Challenge 1 的 COW 实现。普通 fork 路径中，`copy_mm()` 区分 `CLONE_VM`、内核线程和普通用户进程，普通路径创建新 `mm`、根页表并在 `oldmm` 锁内调用 `dup_mmap()`；`dup_mmap()` 按 VMA 复制区间和权限；`copy_range()` 按页建立父子映射，并为后续 COW 保留 `share` 参数。
+
+COW 采用 Linux 风格的 VMA/fault 判定，不新增 `PTE_COW`：`copy_range(share=true)` 把父子 PTE 都清为只读并共享物理页，`do_pgfault()` 只在 store 缺页、地址属于可写 VMA、PTE 有效且用户可读、`PTE_W=0` 时进入 COW；`do_cowfault()` 根据 `page_ref` 在“原地恢复写权限”和“分配新页复制”之间选择；`copy_to_user()` 在内核写用户栈前主动解除 COW。该路径通过 `cowtest`、`badarg`、`exit`、`forktest` 和 `faultread` 验证，并在报告中补充了 COW 状态转换、Dirty COW 对照和单核 QEMU 下的边界说明。
 
 ### 6.2 主要问题与解决
 
@@ -351,6 +1052,7 @@ make run-nox-cowtest
 | 页表检查插入了错误的复制函数 | 代码检查发现检查用户写权限的循环位于 `copy_from_user()`，其目标是内核缓冲区 | 将循环移至 `copy_to_user()` 的区间检查与 `memcpy()` 之间 |
 | 用户态封装的参数数量与宽度不一致 | 源码核对发现无参调用也固定读取五个可变参数，原汇编还用 `sd` 向 `int` 大小的返回槽写入 8 字节 | 改用固定的机器字参数，将返回值直接绑定到 `a0` |
 | 用户忙循环缺少让出 CPU 的机会 | 对照 `spin` 发现原时钟中断只计数，用户进程的死循环没有主动调度点 | 用户态时钟中断设置 `need_resched`，在 trap 返回前调用调度器 |
+| `divzero` 被 GCC 15 优化 | `1 / zero` 在编译期被折叠为 0，评分要求 `-1` | 在 `user/divzero.c` 中使用显式 RISC-V `div` 指令 |
 
 ### 6.3 本部分知识点与 OS 原理的对应
 

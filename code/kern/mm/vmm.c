@@ -239,7 +239,7 @@ int dup_mmap(struct mm_struct *to, struct mm_struct *from)
     return 0;
 }
 
-// do_cowfault - 处理一次写时复制缺页 -lzs
+// do_cowfault - 处理一次写时复制缺页
 // ptep 指向 addr 所在页在 mm 页表中当前有效的只读 PTE。
 static int
 do_cowfault(struct mm_struct *mm, struct vma_struct *vma, uintptr_t addr, pte_t *ptep)
@@ -277,7 +277,7 @@ do_cowfault(struct mm_struct *mm, struct vma_struct *vma, uintptr_t addr, pte_t 
     return 0;
 }
 
-// do_pgfault - 本实验只处理 COW 写缺页 -lzs
+// do_pgfault - 本实验只处理 COW 写缺页
 // 其余类型的缺页（如页不存在、只读 VMA 被写）直接返回错误。
 int
 do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
