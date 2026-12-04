@@ -685,6 +685,12 @@ p_memsz - p_filesz：必须为零
 
 `load_icode()` 对每个页先 `memset(kva, 0, PGSIZE)`，再复制文件覆盖的部分。这样既处理了整页 BSS，也处理了最后一页中“文件数据 + 部分 BSS”的混合情况。`testbss` 会检查 `bigarray` 全为 0，正是验证这条路径。
 
+#### 4.6.4 装载结果与用户态运行的对应关系
+
+以 `hello` 为例，检查构建产物 `obj/user/hello.asm`，可确认其 ELF 入口 `_start` 位于用户虚拟地址 `0x800020`；用户库中用于输出字符的 `sys_putc` 则在 `0x8000a6` 执行 `ecall`。这两个地址来自实际构建产物，而不是内核镜像中 ELF 二进制数据的存放地址。
+
+2026 年 12 月 3 日的双 GDB 调试中，QEMU 在处理该 `ecall` 前读取到 `env->priv = 0`、`env->pc = 0x8000a6`、`env->gpr[2] = 0x7ffffee0`。这说明 `hello` 的指令已经在 U 态的低地址空间内执行，且用户栈已被使用。结合 `do_execve()` 对入口、用户栈和页表的设置，以及 `hello` 的运行通过结果，可以验证“内核中嵌入 ELF 字节”和“exec 后在用户地址空间执行”是两个不同阶段。具体寄存器变化和对应的 QEMU 实现见第 4.7 节。
+
 
 ### 4.7 分支任务　双 GDB 调试 `ecall` 与 `sret`
 
@@ -695,6 +701,8 @@ p_memsz - p_filesz：必须为零
 本分支任务使用两个 GDB：一个 RISC-V GDB 调试 QEMU 中运行的 ucore 内核，一个 x86 GDB 附加到调试版 QEMU 进程，观察 QEMU 的地址翻译和 TCG/TLB 路径。
 
 #### 4.7.1 调试环境
+
+以下保留课程容器中 QEMU 4.1.1 的复现方式。本节 `ecall` 实测记录来自 WSL 中的 QEMU 7.0.0，相关源码位于 `/home/tanch/qemu-7.0.0/target/riscv/`，与本次检查的内核、用户 ELF 反汇编地址一致。复现时应使用实际编译出的调试版 QEMU，而非直接套用其他版本的源码行号。
 
 普通 QEMU 4.1.1 不替换，另外编译一份带调试符号的 QEMU：
 
@@ -725,6 +733,14 @@ make debug QEMU=/work/qemu-debug-src/qemu-4.1.1/riscv64-softmmu/qemu-system-risc
 ```
 
 `make debug` 在正常 QEMU 参数后追加 `-s -S`，QEMU 在第一条指令前暂停，并开放 GDB stub。
+
+若使用本次实测所在的 WSL 环境，可直接使用已经编译出的 QEMU 7.0.0：
+
+```bash
+cd /home/tanch/os/OS/code
+make build-hello
+make debug QEMU=/home/tanch/qemu-7.0.0/build/qemu-system-riscv64
+```
 
 #### 终端 2：附加到 QEMU 的 x86 GDB
 
@@ -784,65 +800,176 @@ make gdb
 
 `set remotetimeout unlimited` 用于避免双 GDB 同时停住时出现远程包超时。
 
-#### 4.7.3 观察 `ecall`
-
-在用户库 `user/libs/syscall.c` 中，`syscall()` 通过内联汇编把调用号放入 `a0`，参数放入 `a1` 到 `a5`，然后执行 `ecall`：
-
-```c
-register uintptr_t a0 asm("a0") = num;
-register uintptr_t a1 asm("a1") = arg0;
-...
-asm volatile("ecall"
-             : "+r"(a0)
-             : "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5)
-             : "memory");
-```
-
-在内核 GDB 中命中 `exception_handler()` 时，检查：
+对 `hello` 加载用户 ELF 的调试符号（`0x800020` 是当前用户 ELF 的 `.text` 起始地址）：
 
 ```gdb
-(gdb) p/x tf->cause
-(gdb) p/x tf->epc
-(gdb) p/x tf->gpr.a0
-(gdb) p/x tf->gpr.a1
-(gdb) p/x tf->status
+(gdb) add-symbol-file obj/__user_hello.out 0x800020
+(gdb) disassemble 0x80009a,0x8000ae
 ```
 
-预期：
+跟踪 `ecall` / `sret` 时，宿主侧应先禁用之前用于地址翻译分析的高频断点，避免每次 TLB 查询都使 guest GDB 停止响应。
 
-- `tf->cause == 8`，即 `CAUSE_USER_ECALL`；
-- `tf->epc` 指向用户态 `ecall` 指令；
-- `tf->gpr.a0` 是系统调用号，`a1` 起是参数；
-- `tf->status` 中 `SPP=0`，说明陷入来自 U 态；
-- `exception_handler()` 先执行 `tf->epc += 4`，再调用 `syscall()`，因此返回用户态后从 `ecall` 的下一条指令继续。
+#### 4.7.3 观察 `ecall`
 
-同时可在终端 2 观察 QEMU 取指/访存路径。用户态 `ecall` 不是普通取指翻译，QEMU GDB 的条件断点更适合观察内核入口或用户页表项访问；判读时仍应以调用栈是否经过 `tlb_fill()` 为准。
+**（1）定位本次系统调用**
+
+选择 `hello` 的第一次字符输出作为单次跟踪对象。用户库 `user/libs/syscall.c` 约定将系统调用号放入 `a0`，参数放入 `a1` 至 `a5`。当前构建产物 `obj/user/hello.asm` 的对应反汇编如下：
+
+```asm
+80009a:  mv      a1,a0
+80009e:  li      a0,30
+8000a6:  ecall                    # 00000073
+8000aa:  sext.w  a0,a0            # ecall 返回后的下一条指令
+8000ac:  ret
+```
+
+用户程序进入 `main()` 后调用 `cprintf()` 输出 `Hello world!!.`。第一次 `sys_putc` 调用中，`a0 = 0x1e = SYS_putc`，`a1 = 0x48`，即字符 `H`。因此跟踪到的是一次真实的用户态输出服务，而不是 SBI 调用或定时器中断。
+
+**（2）QEMU 侧实测结果**
+
+在宿主 GDB 中附加 QEMU 后设置条件断点，过滤掉其他异常和定时器中断：
+
+```gdb
+(gdb) b riscv_cpu_do_interrupt if cs->exception_index == 8
+(gdb) c
+(gdb) display /x env->pc
+(gdb) display /x env->sepc
+(gdb) display /x env->scause
+(gdb) display /x env->mstatus
+(gdb) display env->priv
+(gdb) p/x env->stvec
+(gdb) p/x env->gpr[2]
+(gdb) n
+```
+
+下面为 12 月 3 日实际 GDB 单步记录整理出的数值。表中“处理前”是进入 QEMU 的异常处理函数、尚未改写相关 CSR 的状态，“处理后”是 QEMU 完成 S 态陷入操作的状态。
+
+| 观察项 | QEMU 处理前（实测） | QEMU 处理后（实测） | 分析 |
+|---|---|---|---|
+| `env->priv` | `0` | `1` | CPU 从 U 态进入 S 态 |
+| `env->pc` | `0x8000a6` | `0xffffffffc0200e14` | 从用户 `ecall` 转到内核 `__alltraps` |
+| `env->sepc` | `0x800020` | `0x8000a6` | 保存本次异常指令地址，而非其下一条指令 |
+| `env->scause` | `0x8000000000000005` | `0x8` | 原值是先前 S 态时钟中断留下的值；本次异常是 U 态 `ecall` |
+| `env->mstatus` | `0xa000460a2` | `0xa000460a0` | `SIE` 从 1 变为 0，`SPIE=1`、`SPP=0` |
+
+其他实测值：`stvec = 0xffffffffc0200e14`，用户 `sp = 0x7ffffee0`，`a0 = 0x1e`，`a1 = 0x48`。`stvec` 低两位为 0，说明采用 Direct 模式。调用栈包含 `riscv_cpu_do_interrupt -> cpu_handle_exception -> cpu_exec -> tcg_cpus_exec`，表明这次断点处于 guest 实际执行产生的异常处理路径。
+
+需要注意，`sepc`、`scause` 在异常处理前保存的是上一次陷入留下的状态；它们不会因为执行普通用户指令而自动清零。只有处理本次 `ecall` 后的 `scause=8` 才表示当前异常类型。
+
+**（3）对照 QEMU 源码与特权级变化**
+
+QEMU 7.0.0 的 `target/riscv/insn_trans/trans_privileged.c.inc` 中，`trans_ecall()` 调用 `generate_exception(ctx, RISCV_EXCP_U_ECALL)`。TCG 生成异常 helper 调用，而不是直接按照普通函数调用方式跳转到内核。随后 `target/riscv/cpu_helper.c` 的 `riscv_cpu_do_interrupt()` 根据当前特权级及异常委托关系选择 S 态处理分支。其核心逻辑为：
+
+```c
+s = set_field(s, MSTATUS_SPIE, get_field(s, MSTATUS_SIE));
+s = set_field(s, MSTATUS_SPP, env->priv);
+s = set_field(s, MSTATUS_SIE, 0);
+env->mstatus = s;
+env->scause = cause | ((target_ulong)async << (TARGET_LONG_BITS - 1));
+env->sepc = env->pc;
+```
+
+其后将 `env->pc` 设置为由 `stvec` 决定的入口地址，并调用 `riscv_cpu_set_mode(env, PRV_S)`。这与上表中 `sepc`、`scause`、`pc` 和 `priv` 的变化逐项对应。`mstatus` 的相关位也与源码吻合：`SIE` 为 bit 1，`SPIE` 为 bit 5，`SPP` 为 bit 8；两次实测值相差 `0x2`，正是 SIE 位被清零。由于原特权级是 U，SPP 保持 0。
+
+**（4）ucore 侧换栈与系统调用分发**
+
+内核反汇编 `obj/kernel.asm` 证实，实际陷入 PC 对应：
+
+```asm
+ffffffffc0200e14 <__alltraps>:
+ffffffffc0200e14: csrrw sp,sscratch,sp
+ffffffffc0200e18: bnez  sp,ffffffffc0200e20
+ffffffffc0200e1c: csrr  sp,sscratch
+ffffffffc0200e20: addi  sp,sp,-288
+```
+
+RISC-V 的异常入口操作并不自动切换通用寄存器或栈。设本进程内核栈顶为 `K`，则此次陷入前的用户栈指针为实测的 `0x7ffffee0`；根据 `SAVE_ALL` 的实际指令可推导出下面的变化（`K` 的绝对值未在本次记录中保存）：
+
+| 阶段 | `sp` | `sscratch` | 说明 |
+|---|---|---|---|
+| 进入 `__alltraps` 时 | `0x7ffffee0` | `K` | QEMU 已切换特权级和 PC，栈尚未软件切换 |
+| 执行 `csrrw` 后 | `K` | `0x7ffffee0` | 交换用户栈指针与内核栈顶 |
+| 执行 `addi sp,sp,-288` 后 | `K-288` | `0x7ffffee0` | RV64 的 36 个机器字组成 trapframe |
+| 保存完现场 | `K-288` | `0` | 原用户 `sp` 存入 `tf->gpr.sp`，清零 sscratch 以区分内核态嵌套异常 |
+
+在 guest GDB 中可以通过 `b exception_handler if tf->cause == 8 && tf->epc == 0x8000a6` 定位此现场，并检查 `tf->cause`、`tf->epc`、`tf->status` 和 `tf->gpr.a0/a1/sp`。源码 `trap.c` 对 `CAUSE_USER_ECALL` 先执行 `tf->epc += 4`，所以本次返回地址应成为 `0x8000aa`，而后 `syscall()` 将 `sys_putc()` 的返回值 0 写回 `tf->gpr.a0`。这一软件修正不可省略：如果 `sepc` 保持 `0x8000a6`，返回用户态时会重复执行同一条 `ecall`。
+
+本节的 CSR 绝对数值来自已有实测记录，换栈及系统调用分发的后续值由当前源码和反汇编推导，未将推导值冒充为新的 GDB 实测输出。
 
 #### 4.7.4 观察 `sret`
 
-在内核 GDB 中命中 `__trapret` 或 `sret` 前：
+**（1）两种返回场景**
+
+`sret` 既用于首个用户程序的首次启动，也用于处理完 `ecall` 后恢复用户执行。两种场景走同一条 `__trapret` 恢复路径，但 `trapframe.epc` 的来源不同：
+
+| 场景 | `sepc` 的来源 | 返回目标 |
+|---|---|---|
+| 首次启动 `hello` | `do_execve()` 将 ELF 的 `e_entry` 写入 trapframe | `0x800020 <_start>` |
+| 本次 `sys_putc` 返回 | `exception_handler()` 将原 `epc` 加 4 | `0x8000aa <sys_putc+16>` |
+
+注意，`__trapret` 的入口还不是 `sret` 指令本身。实际构建产物中的关键地址如下：
+
+```asm
+ffffffffc0200e84 <__trapret>:
+    ...
+ffffffffc0200e94: addi t0,sp,288
+ffffffffc0200e98: csrw sscratch,t0
+ffffffffc0200e9c: csrw sstatus,s1
+ffffffffc0200ea0: csrw sepc,s2
+    ...                         # 恢复通用寄存器，最后恢复 sp
+ffffffffc0200ee2: sret          # 10200073
+```
+
+**（2）返回状态的核对与结果分析**
+
+本次已保留的真实运行证据是：在随后第一次用户 `ecall` 到达 QEMU 异常处理入口之前，`env->priv=0`、`env->pc=0x8000a6`、用户 `sp=0x7ffffee0`。这从运行结果上验证了首次进入 U 态成功；不能据此声称已经保存了 `sret` 单步前后所有寄存器的独立快照。
+
+针对上节同一次 `sys_putc`，结合已实测的陷入前现场、`sys_putc` 的返回值和 `RESTORE_ALL` 的反汇编，得到下表作为返回阶段的核对结果。表中预期状态须现场复测确认，并非新的实测日志。
+
+| 观察项 | `sret` 指令执行前（推导） | `sret` 执行后（推导） |
+|---|---|---|
+| CPU 特权级 | S（`priv=1`） | U（`priv=0`） |
+| `pc` | `0xffffffffc0200ee2` | `0x8000aa` |
+| `sepc` | `0x8000aa` | `0x8000aa`（不由 `sret` 递增） |
+| `SPP` | `0` | `0` |
+| `SPIE` | `1` | `1` |
+| `SIE` | `0` | `1` |
+| `sp` | `0x7ffffee0` | `0x7ffffee0` |
+| `sscratch` | `K`（内核栈顶） | `K` |
+| `a0` | `0`（`sys_putc` 返回值） | `0` |
+
+上述 `sp` 已在 `sret` 前由最后一条恢复 `sp` 的加载指令恢复为用户栈指针。真正的 `sret` 只负责特权级、PC 与相关状态位的转换，不负责恢复所有通用寄存器；恢复完整现场是 `RESTORE_ALL` 软件的责任。`SIE=1` 表示恢复先前的 SIE 状态；U 态是否能响应委托给 S 态的中断还遵循 RISC-V 的特权级中断规则，不能简单地认为清零 SIE 就能让用户程序永久关闭时钟中断。
+
+**（3）对照 QEMU 对 `sret` 的翻译与执行**
+
+在 QEMU 7.0.0 的 `target/riscv/insn_trans/trans_privileged.c.inc` 中，`trans_sret()` 生成 `gen_helper_sret(cpu_pc, cpu_env)`，随后退出当前翻译块，不直接 chain 到下一块。运行时 `target/riscv/op_helper.c` 的 `helper_sret()` 读取 `env->sepc` 得到 `retpc`，根据 `mstatus.SPP` 得到 `prev_priv`，将 `SPIE` 恢复到 `SIE`，再置 `SPIE=1`、清 `SPP`，调用 `riscv_cpu_set_mode(env, prev_priv)` 并返回 `retpc`。TCG 将该返回值写入 guest PC，下一次执行按新的特权级和 PC 重新选择翻译块。这解释了为什么 `sret` 不只是普通的跳转指令。
+
+**（4）现场复测命令**
+
+在 guest GDB 确认已装载 `hello` 后，可以按以下命令记录完整快照；`0x8000aa` 条件用于避免命中 `init_main` 或其他系统调用的返回路径：
 
 ```gdb
-(gdb) p/x $sepc
-(gdb) p/x $sstatus
-(gdb) p/x $sscratch
+(gdb) b *0xffffffffc0200ee2 if $sepc == 0x8000aa
+(gdb) c
+(gdb) x/i $pc
+(gdb) info registers pc sp a0 sepc sstatus sscratch
 (gdb) si
+(gdb) x/i $pc
+(gdb) info registers pc sp a0 sepc sstatus sscratch
 ```
 
-返回用户态后检查：
+宿主 GDB 可在同一返回场景中设置：
 
 ```gdb
-(gdb) p/x $sepc
-(gdb) p/x $sstatus
+(gdb) b helper_sret if env->sepc == 0x8000aa
+(gdb) c
+(gdb) p/x env->sepc
+(gdb) p/x env->mstatus
+(gdb) p env->priv
+(gdb) finish
 ```
 
-预期：
-
-- `sret` 前 `sstatus.SPP=0`，表示返回 U 态；
-- `sstatus.SPIE=1`，返回后重新允许中断；
-- `sepc` 指向用户程序下一条指令，而不是内核异常入口；
-- `sscratch` 保存下一次从 U 态陷入时使用的内核栈指针；
-- 用户 `a0` 中能看到系统调用返回值。
+`finish` 可观察 helper 返回的目标地址；宿主 GDB 继续执行后，再回 guest GDB 确认实际 PC 是否到达 `0x8000aa`。两侧调试时，若 guest 单步等待而宿主正停在 QEMU 断点，需先在宿主侧继续执行。首次进入 U 态亦可用 `sepc == 0x800020` 筛选。本报告当前没有另一次独立的 `sret` 单步记录，故保留上述可复测步骤和明确标注的状态推导。
 
 #### 4.7.5 QEMU TCG 与 TLB 判读
 
@@ -873,14 +1000,14 @@ asm volatile("ecall"
 - `tlb_fill()`：TLB 未命中后填充翻译缓存；
 - `tcg_gen_code()`：生成/翻译执行块，不是页表查询本身。
 
-本任务记录的截图和寄存器值应保留：
+本任务的实测与复测证据应分别保留：
 
 - `ecall` 前后的 `sepc/scause/sstatus`；
 - `sret` 前后的 `sepc/sstatus/sscratch`；
 - QEMU 侧 `addr/access_type/mmu_idx/satp` 与调用栈；
 - 对应的 `trapentry.S`、`trap.c`、`user/libs/syscall.c` 源码位置。
 
-由于内核地址和用户入口会随构建变化，报告中保留断点命令、寄存器判读和调用栈比记录单次绝对地址更有意义。
+本次实测已经利用 QEMU 异常处理的调用栈和 `env->priv/pc/sepc/scause/mstatus` 对照验证 `ecall` 的特权级转换。TLB 和翻译块部分保留源码分析与定位方法；没有记录到的数值不作为实测结果。由于内核地址可能随构建变化，复测时应先核对 `obj/kernel.sym`、`obj/kernel.asm` 和 `obj/user/hello.asm` 中的符号与指令地址。
 
 
 
@@ -949,11 +1076,11 @@ testbss may pass.
 
 `bigarray` 位于用户 BSS，初始值必须全部为 0；程序检查通过后故意越界写，触发用户异常并由异常退出路径结束。该测试同时验证 `load_icode()` 的整页清零、文件数据复制和 BSS 边界。
 
-双向换栈由 GDB 证据补充：
+双向换栈由第 4.7 节的实际 `ecall` 记录、构建产物反汇编及返回路径状态分析补充：
 
-- U 态 `ecall` 后，`sscratch` 交换得到内核栈，`trapframe` 保存用户 `sp`；
-- `__trapret` 根据 `sstatus.SPP=0` 恢复 U 态，并把 `sp + 36 * REGBYTES` 写回 `sscratch`；
-- `sret` 后 `sepc` 指向用户下一条指令，用户 `sp` 恢复为 `USTACKTOP` 附近的现场。
+- 实测 `ecall` 将 CPU 从 U 态切换到 S 态，`pc` 从 `0x8000a6` 变为 `__alltraps` 的 `0xffffffffc0200e14`，`sepc=0x8000a6`，`scause=8`；
+- 对照 `SAVE_ALL` 和 `RESTORE_ALL`，`sscratch` 交换得到内核栈，`trapframe` 保存用户 `sp`，返回前将内核栈顶写回 `sscratch` 并恢复用户栈；
+- 本次 `ecall` 的预期返回地址是 `0x8000aa`。首次进入 U 态的运行结果已由随后的用户 `ecall` 实测特权级验证；`sret` 前后的完整快照仍按第 4.7.4 节复测。
 
 ### 5.5 进程控制与页表输出运行验证
 
