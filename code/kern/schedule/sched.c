@@ -3,6 +3,39 @@
 #include <proc.h>
 #include <sched.h>
 #include <assert.h>
+#include <stdio.h>
+#include <default_sched.h>
+
+// The regular build can still boot before the Lab6 exercises define a class.
+extern struct sched_class default_sched_class __attribute__((weak));
+
+static list_entry_t timer_list;
+static struct sched_class *sched_class;
+static struct run_queue rq;
+
+void
+sched_init(void)
+{
+    list_init(&timer_list);
+    rq.max_time_slice = MAX_TIME_SLICE;
+    sched_class = &default_sched_class;
+    if (sched_class != NULL) {
+        sched_class->init(&rq);
+        cprintf("sched class: %s\n", sched_class->name);
+    } else {
+        cprintf("sched class: Lab5 scheduler\n");
+    }
+}
+
+void
+sched_class_proc_tick(struct proc_struct *proc)
+{
+    if (sched_class != NULL && proc != idleproc) {
+        sched_class->proc_tick(&rq, proc);
+    } else {
+        proc->need_resched = 1;
+    }
+}
 
 void wakeup_proc(struct proc_struct *proc) {
     assert(proc->state != PROC_ZOMBIE);
@@ -11,51 +44,57 @@ void wakeup_proc(struct proc_struct *proc) {
     if (proc->state != PROC_RUNNABLE) {
         proc->state = PROC_RUNNABLE;
         proc->wait_state = 0;
+        if (sched_class != NULL && proc != current && proc != idleproc) {
+            sched_class->enqueue(&rq, proc);
+        }
     } else {
         warn("wakeup runnable process.\n");
     }
     local_intr_restore(intr_flag);
 }
 
-//LAB4 function3 2413523
-//lab4 请补充你在lab4中的代码
-
-// schedule - 从 proc_list 中挑选一个 PROC_RUNNABLE 的进程投入运行
-//   1. 当前是 idleproc：从链表头开始查找
-//   2. 当前不是 idleproc：从当前进程的下一个位置开始查找（可回绕）
-//   找不到可运行进程时，回到 idleproc
-void schedule(void){
-    bool intr_flag;
-    list_entry_t *le, *last;
-    struct proc_struct *next = NULL;
-
-    local_intr_save(intr_flag);
-    {
-        current->need_resched = 0;
-
-        // 查找起点：idleproc 从链表头开始；否则从当前进程的下一个位置开始
-        last = (current == idleproc) ? &proc_list : &(current->list_link);
-        le = last;
-        do {
-            if ((le = list_next(le)) != &proc_list) {
-                next = le2proc(le, list_link);
-                if (next->state == PROC_RUNNABLE) {
-                    break;
-                }
+// Lab5 process-list selection keeps the skeleton runnable until RR is defined.
+static struct proc_struct *
+pick_next_from_proc_list(void)
+{
+    list_entry_t *start = current == idleproc ? &proc_list : &current->list_link;
+    list_entry_t *entry = start;
+    do {
+        entry = list_next(entry);
+        if (entry != &proc_list) {
+            struct proc_struct *proc = le2proc(entry, list_link);
+            if (proc->state == PROC_RUNNABLE) {
+                return proc;
             }
-        } while (le != last);
-
-        // 没有找到可运行进程，则回到 idleproc
-        if (next == NULL || next->state != PROC_RUNNABLE) {
-            next = idleproc;
         }
+    } while (entry != start);
+    return NULL;
+}
 
-        next->runs++;
-        if (next != current) {
-            proc_run(next);
+void schedule(void) {
+    bool intr_flag;
+    struct proc_struct *next;
+    local_intr_save(intr_flag);
+    current->need_resched = 0;
+
+    if (sched_class == NULL) {
+        next = pick_next_from_proc_list();
+    } else {
+        if (current != idleproc && current->state == PROC_RUNNABLE) {
+            sched_class->enqueue(&rq, current);
         }
+        next = sched_class->pick_next(&rq);
+        if (next != NULL) {
+            sched_class->dequeue(&rq, next);
+        }
+    }
+    if (next == NULL) {
+        next = idleproc;
+    }
+
+    next->runs++;
+    if (next != current) {
+        proc_run(next);
     }
     local_intr_restore(intr_flag);
 }
-
-

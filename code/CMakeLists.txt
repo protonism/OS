@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.17)
-project(lab5 C)
+project(lab6 C)
 
 set(CMAKE_C_STANDARD 11)
 
@@ -24,10 +24,10 @@ include_directories(user/libs)
 # Use the lab Makefile to link the RISC-V kernel and embedded user ELFs.
 find_program(LAB_MAKE NAMES gmake make)
 if(NOT LAB_MAKE)
-    message(FATAL_ERROR "GNU Make is required to build Lab5")
+    message(FATAL_ERROR "GNU Make is required to build Lab6")
 endif()
 
-add_custom_target(lab5 ALL
+add_custom_target(lab6 ALL
         COMMAND "${LAB_MAKE}"
         WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         SOURCES
@@ -69,6 +69,9 @@ add_custom_target(lab5 ALL
         kern/process/proc.c
         kern/process/proc.h
         kern/process/switch.S
+        kern/schedule/default_sched.c
+        kern/schedule/default_sched.h
+        kern/schedule/default_sched_stride.c
         kern/schedule/sched.c
         kern/schedule/sched.h
         kern/sync/sync.h
@@ -87,6 +90,7 @@ add_custom_target(lab5 ALL
         libs/rand.c
         libs/riscv.h
         libs/sbi.h
+        libs/skew_heap.h
         libs/stdarg.h
         libs/stdio.h
         libs/stdlib.h
@@ -95,6 +99,8 @@ add_custom_target(lab5 ALL
         libs/unistd.h
         tools/sign.c
         tools/test_cow.c
+        tools/test_lab6.c
+        tools/test_lab6.h
         tools/user.ld
         tools/vector.c
         user/badarg.c
@@ -115,7 +121,9 @@ add_custom_target(lab5 ALL
         user/libs/ulib.c
         user/libs/ulib.h
         user/libs/umain.c
+        user/matrix.c
         user/pgdir.c
+        user/priority.c
         user/softint.c
         user/spin.c
         user/testbss.c

@@ -82,6 +82,13 @@ void kernel_thread_entry(void);
 void forkrets(struct trapframe *tf);
 void switch_to(struct context *from, struct context *to);
 
+void
+lab6_set_priority(uint32_t priority)
+{
+    cprintf("set priority to %u\n", priority);
+    current->lab6_priority = priority == 0 ? 1 : priority;
+}
+
 // set_proc_name - set the name of proc
 char *
 set_proc_name(struct proc_struct *proc, const char *name)
@@ -749,7 +756,7 @@ static struct proc_struct *alloc_proc(void){
     
     if (proc == NULL) return NULL;
 
-    // Also initializes Lab5 fields: exit_code, wait_state, cptr, yptr, optr.
+    // Also zeroes the run queue pointer, time slice, and stride.
     memset(proc, 0, sizeof(struct proc_struct));
 
     proc->state = PROC_UNINIT; // 标记未初始化
@@ -766,6 +773,9 @@ static struct proc_struct *alloc_proc(void){
 
     list_init(&proc->list_link);
     list_init(&proc->hash_link);
+    list_init(&proc->run_link);
+    skew_heap_init(&proc->lab6_run_pool);
+    proc->lab6_priority = 1;
 
     return proc;
 }

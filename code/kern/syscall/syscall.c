@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <pmm.h>
 #include <assert.h>
+#include <clock.h>
 // 添加头文件 -lzs
 #include <error.h>
 
@@ -107,6 +108,20 @@ sys_pgdir(uint64_t arg[])
     return 0;
 }
 
+static int
+sys_gettime(uint64_t arg[])
+{
+    // The clock ticks at 100 Hz.
+    return (int)(ticks * 10);
+}
+
+static int
+sys_lab6_set_priority(uint64_t arg[])
+{
+    lab6_set_priority((uint32_t)arg[0]);
+    return 0;
+}
+
 static int (*const syscalls[])(uint64_t arg[]) = {
     [SYS_getpid] = sys_getpid,
     [SYS_yield] = sys_yield,
@@ -117,6 +132,8 @@ static int (*const syscalls[])(uint64_t arg[]) = {
     [SYS_exec] = sys_exec,
     [SYS_putc] = sys_putc,
     [SYS_pgdir] = sys_pgdir,
+    [SYS_gettime] = sys_gettime,
+    [SYS_lab6_set_priority] = sys_lab6_set_priority,
 };
 
 #define NUM_SYSCALLS (sizeof(syscalls) / sizeof(syscalls[0]))

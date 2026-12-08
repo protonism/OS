@@ -6,6 +6,7 @@
 #include <kdebug.h>
 #include <memlayout.h>
 #include <mmu.h>
+#include <proc.h>
 #include <riscv.h>
 #include <sched.h>
 #include <stdio.h>
@@ -106,9 +107,8 @@ void interrupt_handler(struct trapframe *tf){
 #ifdef LAB3_SHUTDOWN_AFTER
             if (ticks >= LAB3_SHUTDOWN_AFTER) sbi_shutdown();
 #endif
-            // lab5: 用户进程可能一直忙循环。时钟打断 U 态时，申请重新调度 -lzs
-            if (current != NULL && !trap_in_kernel(tf)) {
-                current->need_resched = 1;
+            if (current != NULL) {
+                sched_class_proc_tick(current);
             }
             break;
             // lab3实验只完成时钟相关中断，其它中断后续实验完成

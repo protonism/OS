@@ -5,6 +5,7 @@
 #include <kdebug.h>
 #include <kmonitor.h>
 #include <pmm.h>
+#include <sched.h>
 #include <stdio.h>
 #include <string.h>
 #include <trap.h>
@@ -34,6 +35,7 @@ int kern_init(void) {
     pic_init(); // init interrupt controller
     idt_init(); // init interrupt descriptor table
     vmm_init();  // init virtual memory management
+    sched_init(); // init scheduler before creating processes
     proc_init(); // init process table
 
     clock_init();   // init clock interrupt
