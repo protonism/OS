@@ -122,6 +122,18 @@ sys_lab6_set_priority(uint64_t arg[])
     return 0;
 }
 
+// 2413073 thc
+static int
+sys_lab6_set_expt(uint64_t arg[])
+{
+    if (arg[0] == 0 || arg[0] >= 0xffffffffULL) {
+        return -E_INVAL;
+    }
+
+    lab6_set_expected_runtime((uint32_t)arg[0]);
+    return 0;
+}
+
 static int (*const syscalls[])(uint64_t arg[]) = {
     [SYS_getpid] = sys_getpid,
     [SYS_yield] = sys_yield,
@@ -134,6 +146,7 @@ static int (*const syscalls[])(uint64_t arg[]) = {
     [SYS_pgdir] = sys_pgdir,
     [SYS_gettime] = sys_gettime,
     [SYS_lab6_set_priority] = sys_lab6_set_priority,
+    [SYS_lab6_set_expt] = sys_lab6_set_expt, // lab6 新增
 };
 
 #define NUM_SYSCALLS (sizeof(syscalls) / sizeof(syscalls[0]))

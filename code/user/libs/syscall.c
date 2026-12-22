@@ -89,3 +89,10 @@ sys_lab6_set_priority(uint64_t priority)
 {
     syscall(SYS_lab6_set_priority, (uintptr_t)priority, 0, 0, 0, 0);
 }
+
+// 2413073 thc
+int
+sys_lab6_set_expt(uint64_t expected_runtime)
+{
+    return syscall(SYS_lab6_set_expt, (uintptr_t)expected_runtime, 0, 0, 0, 0);
+}

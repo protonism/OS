@@ -37,6 +37,24 @@ CFLAGS  := -mcmodel=medany -O2 -std=gnu99 -Wno-unused
 CFLAGS	+= -fno-builtin -Wall -nostdinc $(DEFS)
 CFLAGS	+= -fno-stack-protector -ffunction-sections -fdata-sections
 CFLAGS	+= -g
+
+# Lab6 调度算法选择
+SCHED ?= RR
+
+ifeq ($(SCHED),RR)
+    CFLAGS += -DSCHED_RR
+else ifeq ($(SCHED),FIFO)
+    CFLAGS += -DSCHED_FIFO
+else ifeq ($(SCHED),SJF)
+    CFLAGS += -DSCHED_SJF
+else ifeq ($(SCHED),PRIORITY)
+    CFLAGS += -DSCHED_PRIORITY
+else ifeq ($(SCHED),STRIDE)
+    CFLAGS += -DSCHED_STRIDE
+else
+    $(error Unknown scheduling algorithm: $(SCHED))
+endif
+
 CTYPE	:= c S
 
 LD      := $(GCCPREFIX)ld
@@ -250,6 +268,7 @@ GRADE_QEMU_OUT	:= .qemu.out
 HANDIN			:= proj$(PROJ)-handin.tar.gz
 
 TOUCH_FILES		:= kern/process/proc.c kern/trap/trap.c
+TOUCH_FILES 	+= kern/schedule/sched.c
 
 MAKEOPTS		:= --quiet --no-print-directory
 

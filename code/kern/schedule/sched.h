@@ -50,4 +50,9 @@ void sched_init(void);
 void wakeup_proc(struct proc_struct *proc);
 void schedule(void);
 void sched_class_proc_tick(struct proc_struct *proc);
+
+// 2413073 thc -- 新增统计输出函数
+void print_sched_stats(struct proc_struct *proc);
+void print_sched_summary(void);
+
 #endif /* !__KERN_SCHEDULE_SCHED_H__ */

@@ -55,3 +55,10 @@ void
 lab6_setpriority(uint32_t priority) {
     sys_lab6_set_priority(priority);
 }
+
+// 2413073 thc
+int
+lab6_set_expt(uint32_t expected_runtime)
+{
+    return sys_lab6_set_expt(expected_runtime);
+}

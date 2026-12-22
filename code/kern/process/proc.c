@@ -13,6 +13,8 @@
 #include <assert.h>
 #include <unistd.h>
 
+#include <clock.h>
+
 /* ------------- process/thread mechanism design&implementation -------------
 (an simplified Linux process/thread mechanism )
 introduction:
@@ -82,8 +84,13 @@ void kernel_thread_entry(void);
 void forkrets(struct trapframe *tf);
 void switch_to(struct context *from, struct context *to);
 
-void
-lab6_set_priority(uint32_t priority)
+// 2413073 thc
+void lab6_set_expected_runtime(uint32_t expected_runtime){
+    cprintf("set expected runtime to %u\n", expected_runtime);
+    current->expected_runtime = expected_runtime;
+}
+
+void lab6_set_priority(uint32_t priority)
 {
     cprintf("set priority to %u\n", priority);
     current->lab6_priority = priority == 0 ? 1 : priority;
@@ -350,6 +357,12 @@ do_exit(int error_code)
     // 保存退出码、更新进程树和唤醒父进程在同一个关中断区完成
     bool intr_flag;
     local_intr_save(intr_flag);
+
+    // Lab6 记录进程完成时间
+    current->stats.finish_time = ticks;
+    // Lab6 输出进程统计信息
+    print_sched_stats(current);
+
     current->exit_code = error_code;
     current->state = PROC_ZOMBIE;
 
@@ -725,6 +738,8 @@ static int init_main(void *arg){
     }
     assert(ret == -E_BAD_PROC);
     cprintf("all user-mode processes have quit.\n");
+    print_sched_summary();
+    
     assert(current == initproc && initproc->cptr == NULL);
     assert(nr_process == 2);
     assert(list_next(&proc_list) == &initproc->list_link);
@@ -775,8 +790,11 @@ static struct proc_struct *alloc_proc(void){
     list_init(&proc->hash_link);
     list_init(&proc->run_link);
     skew_heap_init(&proc->lab6_run_pool);
+    proc->rq = NULL;
+    proc->time_slice = 0;
+    proc->lab6_stride = 0;
     proc->lab6_priority = 1;
-
+    proc->expected_runtime = (uint32_t) - 1; // 未指定预计时间默认排最后
     return proc;
 }
 

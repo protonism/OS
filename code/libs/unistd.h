@@ -20,6 +20,8 @@
 #define SYS_shmem           22
 #define SYS_putc            30
 #define SYS_pgdir           31
+
+#define SYS_lab6_set_expt 254
 #define SYS_lab6_set_priority 255
 
 /* SYS_fork flags */
