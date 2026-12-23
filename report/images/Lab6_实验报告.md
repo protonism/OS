@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | A | 唐涵城 2413073 | 前序代码迁移、调度框架、RR、公共接口、测试与评价 |
 | B | | FIFO、SJF |
-| C | | Stride、Priority |
+| C | 尤祺乐 2413523 | Stride、Priority |
 
 ## 1. 对本章整体逻辑的理解
 
@@ -152,11 +152,185 @@ RR 能限制单个计算型进程连续占用 CPU 的时间。若五个任务同
 
 ## 4. 功能模块三 · Stride（成员 C）
 
-### 4.1 Spec 与 Prompt
+### 4.1 Prompt
 
-### 4.2 核心函数、步长计算与溢出证明
+```text
+当前仓库是一个简易的系统内核，现在需要为内核实现Stride进程调度算法，具体来说，你应该实现以下函数：
+static int proc_stride_comp_f(void *a, void *b);
+static void stride_init(struct run_queue *rq);
+static void stride_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void stride_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *stride_pick_next(struct run_queue *rq);
+static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc);
 
-### 4.3 调试过程与验证
+Stride调度算法整体来说，每个进程会维护一个stride和priority，你阅读repo/OS/code/kern/process/proc.h即可看到，我们整体上希望每个进程所占用的时间大致上符合它们的priority，那我们在每一次调度时，从所有runnable的进程中选择最小stride的进程，并为其stride加上pass=BigStride/priority，其中BigStride是一个很大的数，然后在一段固定的时间后重新调度。显然，在足够长时间的调度后，每个进程获得的时间的比值应该和对应优先级的比值是近似的，这样就实现了我们希望的效果。
+
+由于我们每一次调度都需要选择最小stride的进程，阅读repo/OS/code/kern/schedule/sched.h可以发现，run_queue维护了一个skew_heap_entry_t，阅读repo/OS/code/libs/skew_heap.h，你可以发现这里实现了一个优先队列，skew_heap_entry_t即表示当前优先队列的首元素。你应该考虑用优先队列来优化选取最小stride的复杂度。
+
+你还需要考虑到stride的溢出问题，由于在每一次调度中，我们可以证明最大的stride和最小的stride之差一定不超过最大的pass，我们约定priority>1，因此选择适当的的BigStride可以约束最大的stride和最小的stride之差在整数的范围内，这样我们在比较时可以转化为有符号整数进行比较，可以在可能溢出的情况下保证可以正确地进行比较。
+
+proc_stride_comp_f函数应该比较a、b两个进程的stride，你当然需要注意处理以上的溢出问题，但除此之外，这个函数应该是作为skew_heap的一系列接口的参数，用于为接口提供相应的比较函数，因此你应该注意到a、b应该是skew_heap_entry_t，并且函数应该返回-1、0、1。
+
+stride_init顾名思义应该初始化调度器类的信息，并将当前的运行队列初始化为为一个空的容器结构。
+
+stride_enqueue和stride_dequeue是用于维护当前的可运行进程的，具体来说，enqueue应该将proc加入运行队列，如果其是第一次入列还需初始化其stride；dequeue则需要将其删除。你应该使用优先队列提供的相应接口，并正确维护rq的相应属性。
+
+stride_pick_next应该返回运行队列中stride值最小的对应进程，并按照规则更新相应的stride。
+
+stride_proc_tick应该检测当前进程是否已用完分配的时间片。如果时间片用完，应该设置need_resched以引起进程切换。注意到你在stride_init应该维护了rq的max_time_slice，你需要考虑时间片的最大约束。
+
+如果你没有问题，请开始完成任务。
+```
+
+### 4.2 证明
+
+考虑当前调度有 $n$ 个进程，并不失一般性地令 $\text{priority}_{1}\le\text{priority}_{2}\le\cdots\le\text{priority}_{n}$。
+
+首先证明 $\max\limits_{k}\text{stride}_{k}-\min\limits_{k}\text{stride}_{k}\le\max\limits_{k}\text{pass}_{k}$，假设存在特定的 stride 使得 $\max\limits_{k}\text{stride}_{k}-\min\limits_{k}\text{stride}_{k}>\max\limits_{k}\text{pass}_{k}$，我们假设最大 stride 对应的进程为第 $i$ 个进程，最小 stride 对应的进程为第 $j$ 个进程，即 $\text{stride}_{i}-\text{stride}_{j}>\max\limits_{k}\text{pass}_{k}$。初始情况下 $\text{stride}_{i}=\text{stride}_{j}$，因此若 $\text{stride}_{i}-\text{stride}_{j}>\max\limits_{k}\text{pass}_{k}$，一定已经经过算法的若干轮迭代。由于 $\text{stride}_{j}\ge 0$，有 $\text{stride}_{i}>\max\limits_{k}\text{pass}_{k}>0$，即现在的 $\text{stride}_{i}$ 一定经过了至少一次的增加。我们考虑 $\text{stride}_{i}$ 的最后一次增加，记那一轮迭代进程 $i$、$j$ 的 stride 分别为 $\text{old\_stride}_{i}$、$\text{old\_stride}_{j}$。由于那一轮迭代选择了进程 $i$，因此一定有 $\text{old\_stride}_{i}\le\text{old\_stride}_{j}$，又因为 $\text{old\_stride}_{j}\le\text{stride}_{j}$，有 $\text{old\_stride}_{i}\le\text{stride}_{j}$。又有 $\text{pass}_{i}\le\max\limits_{k}\text{pass}_{k}$，因此 $\text{old\_stride}_{i}+\text{pass}_{i}\le\text{stride}_{j}+\max\limits_{k}\text{pass}_{k}$。因为这是 $\text{stride}_{i}$ 的最后一次增加，有 $\text{old\_stride}_{i}+\text{pass}_{i}=\text{stride}_{i}$，整理即可得 $\text{stride}_{i}-\text{stride}_{j}\le\max\limits_{k}\text{pass}_{k}$，即 $\max\limits_{k}\text{stride}_{k}-\min\limits_{k}\text{stride}_{k}\le\max\limits_{k}\text{pass}_{k}$。这与我们的假设不符合，因此假设是不成立的，不存在特定的 stride 使得 $\max\limits_{k}\text{stride}_{k}-\min\limits_{k}\text{stride}_{k}>\max\limits_{k}\text{pass}_{k}$。因此我们证得 $\max\limits_{k}\text{stride}_{k}-\min\limits_{k}\text{stride}_{k}\le\max\limits_{k}\text{pass}_{k}$。
+
+接下来说明 BigStride 取值的约束。记 stride 的真实值为 $a$、$b$，用 `uint32_t` 保存的 stride 分别为 $a_{\text{uint}}=a\bmod 2^{32}$、$b_{\text{uint}}=b\bmod 2^{32}$。两者作差并转换为 `int32_t` 后得到 $\text{diff}=(a\bmod 2^{32}-b\bmod 2^{32}+2^{31})\bmod 2^{32}-2^{31}$。由数论知识可知，要让 $\text{diff}=a-b$，需要满足 $-2^{31}\le a-b\le 2^{31}-1$。由于比较函数可能按相反顺序调用，为避免边界方向产生歧义，还需要更严格的条件 $|a-b|\le 2^{31}-1$。由第一部分的证明，$\max\limits_{k}\text{stride}_{k}-\min\limits_{k}\text{stride}_{k}\le\max\limits_{k}\text{pass}_{k}$。因此，只要保证 $\max\limits_{k}\text{pass}_{k}\le 2^{31}-1$，就能保证任意两个进程的 stride 差值满足上述条件。又因为 $\text{pass}=\frac{\text{BigStride}}{\text{priority}}$，且当前实现允许 $\text{priority}=1$，此时 $\text{pass}=\text{BigStride}$，所以必须取 $\text{BigStride}\le 2^{31}-1$。本实现取 $\text{BigStride}=2^{31}-1$，即 `0x7fffffff`。
+
+接下来证明经过足够多的时间片后，每个进程分配到的时间片数目和其优先级大致成正比。我们记总的调度次数为 $\text{num}$，第 $i$ 个进程的调度次数为 $\text{num}_{i}$。显然地，我们有 $\sum\limits_{i}\text{num}_{i}\cdot\text{pass}_{i}\le n\cdot\max\limits_{k}\text{stride}_{k}$，因为 $\text{stride}_{i}=\text{num}_{i}\cdot\text{pass}_{i}$，且 $\text{stride}_{i}\le\max\limits_{k}\text{stride}_{k}$。但我们也有 $\sum\limits_{i}\text{num}_{i}\cdot\text{pass}_{i}\ge\sum\limits_{i}\text{num}_{i}\cdot\min\limits_{k}\text{pass}_{k}=\left(\sum\limits_{i}\text{num}_{i}\right)\cdot\min\limits_{k}\text{pass}_{k}=\text{num}\cdot\min\limits_{k}\text{pass}_{k}$，因此我们有 $\max\limits_{k}\text{stride}_{k}\ge\text{num}\cdot\frac{\min\limits_{k}\text{pass}_{k}}{n}$。因此，$\text{num}\to\infty$ 时，$\max\limits_{k}\text{stride}_{k}\to\infty$，由第一部分的证明，我们有 $\max\limits_{k}\text{stride}_{k}-\max\limits_{k}\text{pass}_{k}\le\min\limits_{k}\text{stride}_{k}\le\max\limits_{k}\text{stride}_{k}$，即 $1-\frac{\max\limits_{k}\text{pass}_{k}}{\max\limits_{k}\text{stride}_{k}}\le\frac{\min\limits_{k}\text{stride}_{k}}{\max\limits_{k}\text{stride}_{k}}\le 1$，由夹逼准则，我们有 $\text{num}\to\infty$ 时 $\frac{\min\limits_{k}\text{stride}_{k}}{\max\limits_{k}\text{stride}_{k}}\to 1$，进而有 $\text{num}\to\infty$ 时 $\frac{\max\limits_{k}\text{stride}_{k}}{\min\limits_{k}\text{stride}_{k}}\to 1$。又因为对于任意的两个进程 $i$、$j$，有 $\frac{\min\limits_{k}\text{stride}_{k}}{\max\limits_{k}\text{stride}_{k}}\le\frac{\text{stride}_{i}}{\text{stride}_{j}}\le\frac{\max\limits_{k}\text{stride}_{k}}{\min\limits_{k}\text{stride}_{k}}$，由夹逼准则，我们有 $\text{num}\to\infty$ 时 $\frac{\text{stride}_{i}}{\text{stride}_{j}}\to 1$，即 $\text{num}\to\infty$ 时 $\frac{\frac{\text{num}_{i}\cdot\text{BigStride}}{\text{priority}_{i}}}{\frac{\text{num}_{j}\cdot\text{BigStride}}{\text{priority}_{j}}}\to 1$，整理得 $\text{num}\to\infty$ 时 $\frac{\text{num}_{i}}{\text{num}_{j}}\to\frac{\text{priority}_{i}}{\text{priority}_{j}}$。我们记总的时间片为 $t$，第 $i$ 个进程分配到的时间片数为 $t_{i}$，本实现中有 $t=5\cdot\text{num}$，$t_{i}=5\cdot\text{num}_{i}$。因此我们有 $t\to\infty$ 时，对于任意的两个进程 $i$、$j$，有 $\frac{t_{i}}{t_{j}}\to\frac{\text{priority}_{i}}{\text{priority}_{j}}$，即经过足够多的时间片后，每个进程分配到的时间片数目和其优先级大致成正比。
+
+### 4.3 实现
+
+```c
+#define BIG_STRIDE 0x7fffffffU
+
+/*
+ * proc_stride_comp_f - 比较两个进程的 stride
+ *
+ * 作为 skew_heap 的比较函数，a 和 b 实际指向进程内嵌的
+ * skew_heap_entry_t（即 &proc->lab6_run_pool）。
+ * 返回 -1 表示 a < b，0 表示相等，1 表示 a > b。
+ *
+ * 通过 (int32_t) 转换无符号差来处理 32 位回绕问题。
+ */
+static int proc_stride_comp_f(void *a, void *b)
+{
+    struct proc_struct *p = le2proc(a, lab6_run_pool);
+    struct proc_struct *q = le2proc(b, lab6_run_pool);
+
+    int32_t diff = (int32_t)(p->lab6_stride - q->lab6_stride);
+    if (diff < 0) {
+        return -1;
+    } else if (diff > 0) {
+        return 1;
+    }
+    return 0;
+}
+
+/*
+ * stride_init - 初始化 stride 调度器的运行队列
+ */
+static void stride_init(struct run_queue *rq)
+{
+    if (rq->max_time_slice <= 0) {
+        rq->max_time_slice = MAX_TIME_SLICE;
+    }
+    list_init(&rq->run_list);
+    rq->lab6_run_pool = NULL;
+    rq->proc_num = 0;
+}
+
+/*
+ * stride_enqueue - 将可运行进程插入斜堆
+ *
+ * 首次入队时（alloc_proc 已将 lab6_stride 清零）stride 从 0 开始；
+ * 之后再次入队保留已经累计的 stride，以保证长期的公平性。
+ * 同时约束时间片不超过 rq->max_time_slice。
+ */
+static void stride_enqueue(struct run_queue *rq, struct proc_struct *proc)
+{
+    assert(proc != idleproc);
+    assert(proc->rq == NULL);
+
+    if (proc->lab6_priority == 0) {
+        proc->lab6_priority = 1;
+    }
+
+    // 保证进程拥有合法的时间片，且不超过运行队列允许的最大值。
+    if (proc->time_slice <= 0 || proc->time_slice > rq->max_time_slice) {
+        proc->time_slice = rq->max_time_slice;
+    }
+
+    rq->lab6_run_pool = skew_heap_insert(rq->lab6_run_pool,
+                                         &proc->lab6_run_pool,
+                                         proc_stride_comp_f);
+    proc->rq = rq;
+    rq->proc_num++;
+}
+
+/*
+ * stride_dequeue - 将进程从斜堆中删除
+ */
+static void stride_dequeue(struct run_queue *rq, struct proc_struct *proc)
+{
+    assert(proc->rq == rq);
+    assert(rq->proc_num > 0);
+
+    rq->lab6_run_pool = skew_heap_remove(rq->lab6_run_pool,
+                                         &proc->lab6_run_pool,
+                                         proc_stride_comp_f);
+    // 清除该节点残留的堆指针，便于后续再次入队。
+    skew_heap_init(&proc->lab6_run_pool);
+    proc->rq = NULL;
+    rq->proc_num--;
+}
+
+/*
+ * stride_pick_next - 选择 stride 最小的进程并更新其 stride
+ *
+ * 斜堆堆顶即为 stride 最小的进程。
+ */
+static struct proc_struct *stride_pick_next(struct run_queue *rq)
+{
+    skew_heap_entry_t *le = rq->lab6_run_pool;
+    if (le == NULL) {
+        return NULL;
+    }
+
+    struct proc_struct *proc = le2proc(le, lab6_run_pool);
+
+    if (proc->lab6_priority == 0) {
+        proc->lab6_priority = 1;
+    }
+
+    uint32_t pass = BIG_STRIDE / proc->lab6_priority;
+    // priority 极大时保证 pass 至少为 1，避免 stride 永不增长。
+    if (pass == 0) {
+        pass = 1;
+    }
+    proc->lab6_stride += pass;
+
+    return proc;
+}
+
+/*
+ * stride_proc_tick - 时钟中断处理
+ *
+ * 递减当前进程的时间片，耗尽后请求重新调度。
+ */
+static void stride_proc_tick(struct run_queue *rq, struct proc_struct *proc)
+{
+    (void)rq;
+    if (proc->time_slice > 0) {
+        proc->time_slice--;
+    }
+    if (proc->time_slice == 0) {
+        proc->need_resched = 1;
+    }
+}
+
+struct sched_class stride_sched_class = {
+    .name      = "stride_scheduler",
+    .init      = stride_init,
+    .enqueue   = stride_enqueue,
+    .dequeue   = stride_dequeue,
+    .pick_next = stride_pick_next,
+    .proc_tick = stride_proc_tick,
+};
+```
 
 ## 5. Challenge 1 · 其他调度算法实现
 
@@ -165,6 +339,128 @@ RR 能限制单个计算型进程连续占用 CPU 的时间。若五个任务同
 ### 5.2 SJF（成员 B）
 
 ### 5.3 Priority（成员 C）
+
+#### 5.3.1 Prompt
+
+```text
+现在需要为内核实现静态优先级进程调度算法，具体来说，你应该实现以下函数：
+static void priority_init(struct run_queue *rq);
+static void priority_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void priority_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *priority_pick_next(struct run_queue *rq);
+static void priority_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+
+静态优先级调度算法整体来说，在每一次调度时，从所有runnable的进程中选择最大priority的进程，然后在消耗完进程对应的时间片后重新调度。注意，如果存在其他同优先级的进程，则采用RR进行轮转，即时间片耗尽后，由于进程仍然是runnable，repo/OS/code/kern/schedule/sched.c的schdule()会重新将其入队，由于在这个算法中，我们不考虑使用优先队列，而是使用提供的链表结构，因此该进程将会加入链表的尾部，并重新填满时间片，schdule()此时将调用pick_next()寻找下一个最高优先级的进程，以此类推，实现同级别进程之间的轮转。
+
+你需要注意，由于以上理由，为了实现RR轮转，我们使用链表作为运行队列，而不是优先队列。但是你可以复用为stride算法准备的priority属性。
+
+priority_init顾名思义应该初始化调度器类的信息，并将当前的运行队列初始化为为一个空的容器结构。
+
+priority_enqueue和priority_dequeue是用于维护当前的可运行进程的，具体来说，enqueue应该将proc加入运行队列，并根据时间片情况判断是否需要填满；dequeue则需要将其删除。
+
+priority_pick_next应该返回运行队列中priority最大的的对应进程。
+
+priority_proc_tick应该检测当前进程是否已用完分配的时间片。如果时间片用完，应该设置need_resched以引起进程切换。
+
+如果你没有问题，请开始完成任务。
+```
+
+#### 5.3.2 实现
+
+```c
+static void priority_init(struct run_queue *rq)
+{
+    if (rq->max_time_slice <= 0) {
+        rq->max_time_slice = MAX_TIME_SLICE;
+    }
+    list_init(&rq->run_list);
+    rq->proc_num = 0;
+}
+
+/*
+ * priority_enqueue - 将进程加入运行队列尾部
+ *
+ * 与 RR 类似，若时间片已耗尽或非法则重新填满，
+ * 主动让出或阻塞后仍保留有效的时间片余量。
+ */
+static void priority_enqueue(struct run_queue *rq, struct proc_struct *proc)
+{
+    assert(proc != idleproc);
+    assert(proc->rq == NULL && list_empty(&proc->run_link));
+
+    if (proc->time_slice <= 0 || proc->time_slice > rq->max_time_slice) {
+        proc->time_slice = rq->max_time_slice;
+    }
+
+    // 插入队尾，使同优先级进程按入队顺序轮转。
+    list_add_before(&rq->run_list, &proc->run_link);
+    proc->rq = rq;
+    rq->proc_num++;
+}
+
+/*
+ * priority_dequeue - 将进程从运行队列中删除
+ */
+static void priority_dequeue(struct run_queue *rq, struct proc_struct *proc)
+{
+    assert(proc->rq == rq && !list_empty(&proc->run_link));
+    assert(rq->proc_num > 0);
+
+    list_del_init(&proc->run_link);
+    proc->rq = NULL;
+    rq->proc_num--;
+}
+
+/*
+ * priority_pick_next - 选择 priority 最大的进程
+ *
+ * 遍历整个就绪链表，选择 lab6_priority 最大的进程；
+ * 若存在多个相同最高优先级的进程，则选择链表中靠前的
+ * （即等待时间最长的）进程，实现同级 RR 轮转。
+ * 时间复杂度 O(n)，空间复杂度 O(1)。
+ */
+static struct proc_struct *priority_pick_next(struct run_queue *rq)
+{
+    list_entry_t *head = &rq->run_list;
+    struct proc_struct *best = NULL;
+
+    for (list_entry_t *le = list_next(head);
+         le != head;
+         le = list_next(le)) {
+        struct proc_struct *p = le2proc(le, run_link);
+        if (best == NULL || p->lab6_priority > best->lab6_priority) {
+            best = p;
+        }
+    }
+
+    return best;
+}
+
+/*
+ * priority_proc_tick - 时钟中断处理
+ *
+ * 递减当前进程时间片，耗尽后请求重新调度。
+ */
+static void priority_proc_tick(struct run_queue *rq, struct proc_struct *proc)
+{
+    (void)rq;
+    if (proc->time_slice > 0) {
+        proc->time_slice--;
+    }
+    if (proc->time_slice == 0) {
+        proc->need_resched = 1;
+    }
+}
+
+struct sched_class priority_sched_class = {
+    .name      = "priority_scheduler",
+    .init      = priority_init,
+    .enqueue   = priority_enqueue,
+    .dequeue   = priority_dequeue,
+    .pick_next = priority_pick_next,
+    .proc_tick = priority_proc_tick,
+};
+```
 
 ## 6. Challenge 1 · 测试设计与定量评价（成员 A）
 
