@@ -14,6 +14,7 @@
 #include <unistd.h>
 
 #include <clock.h>
+#include <sbi.h>
 
 /* ------------- process/thread mechanism design&implementation -------------
 (an simplified Linux process/thread mechanism )
@@ -748,6 +749,10 @@ static int init_main(void *arg){
     assert(nr_free_pages() * PGSIZE + kmalloc_free_bytes() == free_before);
 
     cprintf("init check memory pass.\n");
+
+    #ifdef DEBUG_GRADE // 避免测试长时间等待
+        sbi_shutdown();
+    #endif
 
     // init is permanent; after reaping its last child, let idle run.
     while (1) {

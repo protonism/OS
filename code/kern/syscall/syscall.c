@@ -8,6 +8,7 @@
 #include <clock.h>
 // 添加头文件 -lzs
 #include <error.h>
+#include <sched.h>
 
 /* Enable the dispatch table when the Lab5 syscall handlers are defined. */
 
@@ -134,6 +135,15 @@ sys_lab6_set_expt(uint64_t arg[])
     return 0;
 }
 
+static int sys_sched_barrier(uint64_t arg[])
+{
+    if (arg[0] >= TEST_PROC_NUM || arg[1] == 0 || arg[1] > 0xffffffffULL) {
+        return -E_INVAL;
+    }
+
+    return sched_barrier((uint32_t)arg[0], (uint32_t)arg[1]);
+}
+
 static int (*const syscalls[])(uint64_t arg[]) = {
     [SYS_getpid] = sys_getpid,
     [SYS_yield] = sys_yield,
@@ -147,6 +157,7 @@ static int (*const syscalls[])(uint64_t arg[]) = {
     [SYS_gettime] = sys_gettime,
     [SYS_lab6_set_priority] = sys_lab6_set_priority,
     [SYS_lab6_set_expt] = sys_lab6_set_expt, // lab6 新增
+    [SYS_sched_barrier] = sys_sched_barrier,
 };
 
 #define NUM_SYSCALLS (sizeof(syscalls) / sizeof(syscalls[0]))

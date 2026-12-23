@@ -20,10 +20,6 @@
 
 static void print_ticks() {
     cprintf("%d ticks\n", TICK_NUM);
-#ifdef DEBUG_GRADE
-    cprintf("End of Test.\n");
-    panic("EOT: kernel seems ok.");
-#endif
 }
 
 /* idt_init - initialize IDT to each of the entry points in kern/trap/vectors.S
@@ -211,6 +207,13 @@ void trap(struct trapframe *tf) {
     current->tf = otf;
     // lab5 ：在 trap() 返回用户态前处理调度和退出 -lzs
     if (!in_kernel) {
+        // 2413073 thc Lab6 测试进程完成指定工作量
+        // Lab6 测试进程退出条件
+        if (current->test_active && !(current->flags & PF_EXITING) &&
+            (current->stats.run_time >= current->workload || sched_test_finished())) {
+            do_exit(0);
+        }
+        
         // 进程已有退出请求时，直接进入下面的退出分支
         if (current->need_resched && !(current->flags & PF_EXITING)) {
             schedule();

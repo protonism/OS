@@ -62,3 +62,8 @@ lab6_set_expt(uint32_t expected_runtime)
 {
     return sys_lab6_set_expt(expected_runtime);
 }
+
+int sched_barrier(uint32_t id, uint32_t workload)
+{
+    return sys_sched_barrier(id, workload);
+}

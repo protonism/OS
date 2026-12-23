@@ -12,5 +12,5 @@ int sys_pgdir(void);
 int sys_gettime(void);
 void sys_lab6_set_priority(uint64_t priority);
 int sys_lab6_set_expt(uint64_t expected_runtime); // lab6 新增
-
+int sys_sched_barrier(uint32_t id, uint32_t workload);
 #endif /* !__USER_LIBS_SYSCALL_H__ */

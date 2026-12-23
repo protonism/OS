@@ -21,6 +21,7 @@
 #define SYS_putc            30
 #define SYS_pgdir           31
 
+#define SYS_sched_barrier 253
 #define SYS_lab6_set_expt 254
 #define SYS_lab6_set_priority 255
 
@@ -28,4 +29,7 @@
 #define CLONE_VM            0x00000100  // set if VM shared between processes
 #define CLONE_THREAD        0x00000200  // thread group
 
+// 2413073 thc Lab6 测试模式
+#define TEST_WINDOW_MODE 1
+#define TEST_WINDOW_SIZE 500
 #endif /* !__LIBS_UNISTD_H__ */

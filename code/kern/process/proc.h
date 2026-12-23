@@ -87,11 +87,18 @@ struct proc_struct
     uint32_t expected_runtime;
 
     struct sched_stats stats;
+
+    // 2413073 thc Lab6 测试相关状态
+    uint32_t test_id;       // 测试进程编号
+    uint32_t workload;      // 实际需要获得的CPU时间
+    bool test_active;       // 是否已经开始正式测试
 };
 
 #define PF_EXITING 0x00000001 // getting shutdown
 #define WT_INTERRUPTED 0x80000000 // the wait state could be interrupted
 #define WT_CHILD (0x00000001 | WT_INTERRUPTED)
+
+#define WT_BARRIER (0x00000002 | WT_INTERRUPTED) // 新增阻塞
 
 #define le2proc(le, member) \
     to_struct((le), struct proc_struct, member)

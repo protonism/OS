@@ -96,3 +96,8 @@ sys_lab6_set_expt(uint64_t expected_runtime)
 {
     return syscall(SYS_lab6_set_expt, (uintptr_t)expected_runtime, 0, 0, 0, 0);
 }
+
+int sys_sched_barrier(uint32_t id, uint32_t workload)
+{
+    return syscall(SYS_sched_barrier, (uintptr_t)id, (uintptr_t)workload, 0, 0, 0);
+}

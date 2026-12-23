@@ -55,4 +55,10 @@ void sched_class_proc_tick(struct proc_struct *proc);
 void print_sched_stats(struct proc_struct *proc);
 void print_sched_summary(void);
 
+// 2413073 thc Lab6 同步屏障
+#define TEST_PROC_NUM 5
+int sched_barrier(uint32_t id, uint32_t workload);
+
+// lab6 新增测试结束函数
+bool sched_test_finished(void);
 #endif /* !__KERN_SCHEDULE_SCHED_H__ */
