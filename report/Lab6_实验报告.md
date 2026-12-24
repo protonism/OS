@@ -3,7 +3,7 @@
 | 成员 | 姓名与学号 | 负责内容 |
 | --- | --- | --- |
 | A | 唐涵城 2413073 | 前序代码迁移、调度框架、RR、公共接口、测试与评价 |
-| B | | FIFO、SJF |
+| B | 林泽森 2413576 | FIFO、SJF |
 | C | 尤祺乐 2413523 | Stride、Priority |
 
 ## 1. 对本章整体逻辑的理解
@@ -336,7 +336,186 @@ struct sched_class stride_sched_class = {
 
 ### 5.1 FIFO（成员 B）
 
+#### 5.1.1 Spec 与 Prompt
+
+FIFO（先来先服务）和 RR 都从队尾插入、从队首选取。假设 P1 正在计算，P2 已经在队列中等待，P2 什么时候才能运行？在 RR 下，P1 用完时间片就会请求重新调度。在本次实现的非抢占式 FIFO 下，即使经过相同数量的时钟节拍，P1 仍可继续执行，直到它阻塞、退出或主动让出 CPU。
+
+**Spec。** 每个就绪进程最多在队列中出现一次，空闲进程不参与排队。选择时返回最早入队的进程，空队列返回 `NULL`。选择和出队分开执行。进程阻塞后再次被唤醒时，按这一次入队的顺序排到队尾。
+
+**Prompt 设计**
+
+```text
+我负责在 uCore Lab 6 的调度框架中实现非抢占式 FIFO。请先阅读 kern/schedule/sched.c
+中的 wakeup_proc() 和 schedule()，结合 sched.h 中 struct sched_class 的定义，
+在 kern/schedule/fifo_sched.c 中实现以下接口，并通过 fifo_sched_class 注册。
+
+static void fifo_init(struct run_queue *rq);
+static void fifo_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void fifo_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *fifo_pick_next(struct run_queue *rq);
+static void fifo_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+
+请用 rq->run_list 记录进程进入就绪队列的先后顺序，无需额外记录时间戳。
+新建、被唤醒以及主动让出 CPU 后仍可运行的进程都从队尾插入。入队前用断言排除 idleproc
+和已经挂入队列的进程。出队时用 list_del_init 恢复节点自环，同步更新 proc->rq 和
+rq->proc_num，保证同一进程可以多次入队和出队。
+
+schedule() 在 pick_next() 返回后会单独调用 dequeue()，因此 fifo_pick_next() 只读取队首，
+空队列返回 NULL。以上队列操作均应在 O(1) 时间内完成。
+
+FIFO 沿用 RR 的队列组织方式，取消时间片抢占。运行时间已由 sched_class_proc_tick()
+统一统计，fifo_proc_tick() 应保持 time_slice 和 need_resched 的原值。请说明当 P1 正在
+运行、P2 已经就绪时，连续发生时钟中断和 P1 主动调用 yield() 分别会产生什么调度结果。
+```
+
+#### 5.1.2 实现
+
+在 [`fifo_sched.c`](../code/kern/schedule/fifo_sched.c) 中，`fifo_init()` 用 `list_init()` 使队列头节点自环，并将 `proc_num` 清零。若 `max_time_slice` 尚未配置，则填入框架默认值。FIFO 保留这个字段，运行时无需扣减时间片。以下摘录入队、出队和选择进程的代码。
+
+```c
+static void fifo_enqueue(struct run_queue *rq, struct proc_struct *proc)
+{
+    assert(proc != idleproc);
+    assert(proc->rq == NULL && list_empty(&proc->run_link));
+    list_add_before(&rq->run_list, &proc->run_link);
+    proc->rq = rq;
+    rq->proc_num++;
+}
+
+static void fifo_dequeue(struct run_queue *rq, struct proc_struct *proc)
+{
+    assert(proc->rq == rq && !list_empty(&proc->run_link));
+    assert(rq->proc_num > 0);
+    list_del_init(&proc->run_link);
+    proc->rq = NULL;
+    rq->proc_num--;
+}
+
+static struct proc_struct *fifo_pick_next(struct run_queue *rq)
+{
+    if (list_empty(&rq->run_list)) {
+        return NULL;
+    }
+    return le2proc(list_next(&rq->run_list), run_link);
+}
+```
+
+循环链表中，头节点的前驱是队尾，后继是队首。因此 `list_add_before()` 把新进程放到最后，`list_next()` 则取得最早入队的节点。空队列的后继仍然是头节点，必须先判空，才能用 `le2proc()` 找回进程控制块。出队时用 `list_del_init()` 恢复节点自环并清空 `proc->rq`，这样下次入队时仍能通过断言。这三项操作的时间复杂度均为 O(1)。
+
+#### 5.1.3 时钟中断与主动让出 CPU
+
+```c
+static void fifo_proc_tick(struct run_queue *rq, struct proc_struct *proc)
+{
+    (void)rq;
+    (void)proc;
+}
+```
+
+这里保留空函数有两个原因。第一，公共框架的 `sched_class_proc_tick()` 已经累加了 `stats.run_time`，FIFO 无须再计时。第二，`need_resched` 还可能由 `do_yield()` 置位。若在这里无条件清零，就可能丢掉已有的调度请求。
+
+例如 P1 正在运行，P2、P3 依次等待。普通时钟中断结束后，P1 继续运行。若 P1 主动调用 `yield()`，内核在返回用户态前检查到 `need_resched`，进入 `schedule()`。此时 P1 仍可运行，重新入队后顺序为 P2、P3、P1，接下来选中 P2。若 P1 因等待子进程而阻塞，它就不会在这次调度中重新入队。
+
+我用模拟进程将剩余时间片设为 1，分别以 `need_resched = 0` 和 `1` 为初值，连续调用 10 次 `fifo_proc_tick()`。两次测试中时间片和标志都保持原值，验证了普通节拍既不会发起抢占，也不会撤销已有请求。
+
 ### 5.2 SJF（成员 B）
+
+#### 5.2.1 Spec 与 Prompt
+
+**Spec。** 本次实现的 SJF（短作业优先）在每次调度时，从就绪队列中选出预计 CPU 执行时间最短的进程。预计时间相同则先入队者优先。运行期间即使有更短的任务到达，也要等到下一个调度点再比较。用户进程通过 `lab6_set_expt()` 以 tick 为单位设置 `expected_runtime`，未设置时保留 `alloc_proc()` 给出的无符号最大值 `(uint32_t)-1`。
+
+**Prompt 设计**
+
+```text
+我希望在相同的就绪队列和非抢占条件下，比较 FIFO 与 SJF 的选取顺序。请参考
+kern/schedule/fifo_sched.c，在 kern/schedule/sjf_sched.c 中实现以下接口，
+并通过 sjf_sched_class 注册，沿用现有的 SCHED=SJF 配置。
+
+static void sjf_init(struct run_queue *rq);
+static void sjf_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void sjf_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *sjf_pick_next(struct run_queue *rq);
+static void sjf_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+
+进程通过 lab6_set_expt() 设置预计 CPU 执行时间，单位为 tick。请直接读取 proc_struct
+中的 uint32_t 类型字段 expected_runtime。未设置时该字段为 (uint32_t)-1，应按无符号数
+比较，使这些进程排在所有已设置预计时间的进程之后。
+
+我希望入队操作仍为 O(1)，因此保留 FIFO 的队尾插入方式，在 sjf_pick_next() 中从队首
+开始遍历。仅当新候选的预计时间严格小于当前最小值时才替换候选，保证同值时先入队者优先。
+空队列返回 NULL。最短作业可能位于链表中间，sjf_dequeue() 应通过指定进程的 run_link
+摘除节点，并保持其余进程的相对顺序。
+
+这里采用非抢占式 SJF。运行期间即使有更短的作业到达，也等到下一次调度时再选择。
+sjf_proc_tick() 不递减 expected_runtime，也不改变已有的 need_resched。
+
+请将 P1(8)、P2(2)、P3(4)、P4(2) 和未设置预计时间的 P5 依次入队，逐次选取并出队，
+核对执行顺序是否为 P2、P4、P3、P1、P5。再检查所有进程都未设置预计时间时，选取顺序
+是否与 FIFO 一致。
+```
+
+#### 5.2.2 实现
+
+[`sjf_sched.c`](../code/kern/schedule/sjf_sched.c) 中的 `sjf_init()`、`sjf_enqueue()` 和 `sjf_dequeue()` 沿用 FIFO 的链表操作。我将比较预计时间的工作放在 `sjf_pick_next()` 中，这样入队只需 O(1)，链表也保留了原始入队顺序。每次选择需要遍历一次队列，时间复杂度为 O(n)，额外空间复杂度为 O(1)。
+
+```c
+static struct proc_struct *sjf_pick_next(struct run_queue *rq)
+{
+    list_entry_t *head = &rq->run_list;
+    struct proc_struct *best = NULL;
+
+    for (list_entry_t *le = list_next(head);
+         le != head;
+         le = list_next(le)) {
+        struct proc_struct *p = le2proc(le, run_link);
+        if (best == NULL ||
+            p->expected_runtime < best->expected_runtime) {
+            best = p;
+        }
+    }
+    return best;
+}
+```
+
+以 P1(8)、P2(2)、P3(4)、P4(2) 依次入队为例，括号内为预计执行时间。初始候选是 P1，遍历到 P2 时更新候选。P4 和 P2 同为 2 ticks，由于代码使用严格小于号，P2 保持领先。若改成 `<=`，后入队的 P4 就会越过 P2。选中 P2 后，`sjf_dequeue()` 通过它自己的 `run_link` 将其从链表中间摘除，剩余队列仍为 P1、P3、P4。
+
+`sjf_proc_tick()` 与 FIFO 一样保留空实现。这里的 `expected_runtime` 只参与调度时的比较，运行过程中不会逐 tick 递减。第 6.3 节的测试另用 `workload` 控制实际工作量。若要实现抢占式的最短剩余时间优先（SRTF），还需维护剩余执行时间，并在短任务到达时判断是否抢占当前进程。
+
+#### 5.2.3 调试与验证
+
+**如何验证 SJF 真的选中了短作业？** 我先分别用 `SCHED=FIFO` 和 `SCHED=SJF` 在 QEMU 中运行 `forktree`。两次均打印了 31 条进程信息，最后都输出了 `all user-mode processes have quit.` 和 `init check memory pass.`。检查 [`forktree.c`](../code/user/forktree.c) 后可以看到，所有进程都没有设置预计时间。它们在 SJF 下会按入队顺序运行，因此这个测试只能核对进程创建、主动让出和回收等路径。
+
+为单独检查选择规则，我构造模拟进程控制块，按编号依次入队，反复调用 `pick_next()` 和 `dequeue()` 直到队列为空。下表记录实际选取顺序，括号内的数值以 tick 为单位，横线表示保留默认预计时间。
+
+| 入队顺序 | FIFO 选取顺序 | SJF 选取顺序 |
+| --- | --- | --- |
+| P1(8)、P2(2)、P3(4) | P1 → P2 → P3 | P2 → P3 → P1 |
+| P1(8)、P2(2)、P3(4)、P4(2)、P5(–) | P1 → P2 → P3 → P4 → P5 | P2 → P4 → P3 → P1 → P5 |
+| P1(–)、P2(–)、P3(–) | P1 → P2 → P3 | P1 → P2 → P3 |
+
+**主动让出后一定会换进程吗？** 我让 P1(1)、P2(2) 依次入队，选出 P1，再模拟它主动让出 CPU 并回到队尾。此时两种算法的队列都是 P2、P1。实测 FIFO 选中 P2，SJF 又选中了 P1。原因是 P1 的预计时间仍然更短。对应到 `schedule()`，即使已经响应了调度请求，也可能出现 `next == current`，此时无需切换上下文。
+
+#### 5.2.4 固定工作量下的对照
+
+为复现第 6.3 节的固定工作量实验，我在测试副本中将 [`libs/unistd.h`](../code/libs/unistd.h) 的 `TEST_WINDOW_MODE` 从 1 改为 0。这样 [`sched_test.c`](../code/user/sched_test.c) 会为五个子进程分别设置 100、50、10、20、30 ticks 的工作量和预计时间。在 `code/` 下切换策略前先清理旧的编译产物。
+
+```bash
+make clean
+make run-nox-sched_test SCHED=FIFO
+make clean
+make run-nox-sched_test SCHED=SJF
+```
+
+以只需运行 10 ticks 的 P2 为例，两次运行中它的 PID 都是 5。以下分别是 FIFO 和 SJF 的输出。
+
+```text
+[STATS] pid=5 arrival=2 first=152 finish=162 run=10 wait=150 dispatch=1
+[STATS] pid=5 arrival=2 first=2 finish=12 run=10 wait=0 dispatch=1
+```
+
+P2 在两次实验中都只被选中一次。FIFO 下，它要等 P0 和 P1 运行完毕，等待时间恰好为 100 + 50 = 150 ticks。SJF 下，它在屏障释放时就被选中。两组实验的实际切换次数均为 7，平均等待时间却从 118 ticks 降至 42 ticks。与此同时，最长的 P0 从立即运行变成了等待 110 ticks。
+
+FIFO 适合任务长度相近、希望减少抢占的批处理场景。长任务排在队首时，后面的一批短任务都会被拖延，这就是护航效应。SJF 适合能较准确估计执行时间的批处理场景。若短任务持续到达，长任务可能长期得不到运行机会，出现饥饿。
 
 ### 5.3 Priority（成员 C）
 
